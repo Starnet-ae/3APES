@@ -1,75 +1,62 @@
-export type Model = { id: string; name: string; context_window: number | null; max_output_tokens: number | null }
-export type Chat = { id: string; title: string; created_at: number }
-export type Message = { id: string; role: 'user' | 'assistant'; content: string; model: string | null; created_at: number }
-export type ChatDetail = { chat: Chat; messages: Message[] }
-export type ApiKey = { id: string; label: string; prefix: string; created_at: number; last_used_at: number | null }
-
-const API_URL = (import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8080').replace(/\/$/, '')
-let sessionToken = sessionStorage.getItem('threeapes_demo_session') || ''
-export function setSessionToken(token: string) {
-  sessionToken = token
-  if (token) sessionStorage.setItem('threeapes_demo_session', token)
-  else sessionStorage.removeItem('threeapes_demo_session')
+const BASE = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8080'
+let session = sessionStorage.getItem('threeapes_session') || ''
+export function setSession(t: string) {
+  session = t
+  if (t) sessionStorage.setItem('threeapes_session', t)
+  else sessionStorage.removeItem('threeapes_session')
 }
-export function hasSession() { return Boolean(sessionToken) }
-
-export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
-  const res = await fetch(`${API_URL}${path}`, {
-    ...init,
-    headers: {
-      ...(init.body ? { 'Content-Type': 'application/json' } : {}),
-      ...(sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {}),
-      ...init.headers,
-    },
-  })
-  if (!res.ok) {
-    const body = await res.json().catch(() => ({})) as { error?: string }
-    throw new Error(body.error || `Request failed (${res.status})`)
-  }
-  return res.json() as Promise<T>
+export function hasSession() { return !!session }
+export async function api<T = unknown>(path: string, options: RequestInit = {}, apiKey?: string): Promise<T> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json', ...(options.headers as Record<string,string> || {}) }
+  const bearer = apiKey || session
+  if (bearer) headers.Authorization = `Bearer ${bearer}`
+  const response = await fetch(`${BASE}${path}`, { ...options, headers })
+  const content = await response.json().catch(() => ({}))
+  if (!response.ok) throw new Error(content?.error?.message || `HTTP ${response.status}`)
+  return content as T
 }
-
-export async function streamMessage(
-  chatId: string,
-  content: string,
-  model: string,
-  onEvent: (event: string, data: any) => void,
-): Promise<void> {
-  const res = await fetch(`${API_URL}/api/chats/${encodeURIComponent(chatId)}/messages`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${sessionToken}` },
+export function post<T>(path: string, body: unknown, apiKey?: string): Promise<T> {
+  return api<T>(path, { method: 'POST', body: JSON.stringify(body) }, apiKey)
+}
+export function put<T>(path: string, body: unknown): Promise<T> {
+  return api<T>(path, { method: 'PUT', body: JSON.stringify(body) })
+}
+export async function streamChat(chatId: string, content: string, model: string, onToken: (text: string) => void): Promise<void> {
+  const response = await fetch(`${BASE}/api/chats/${encodeURIComponent(chatId)}/messages`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${session}` },
     body: JSON.stringify({ content, model }),
   })
-  if (!res.ok) {
-    const data = await res.json().catch(() => ({})) as { error?: string }
-    throw new Error(data.error || `Inference failed (${res.status})`)
+  if (!response.ok) {
+    const body = await response.json().catch(() => ({}))
+    throw new Error(body?.error?.message || `HTTP ${response.status}`)
   }
-  if (!res.body) throw new Error('Streaming is unavailable in this browser')
-  const reader = res.body.getReader()
+  if (!response.body) throw new Error('Streaming unavailable')
+  const reader = response.body.getReader()
   const decoder = new TextDecoder()
-  let buffer = ''
-  let terminal = false
-  try {
-    while (true) {
-      const { done, value } = await reader.read()
-      if (done) break
-      buffer += decoder.decode(value, { stream: true })
-      buffer = buffer.replace(/\r\n/g, '\n')
-      let end: number
-      while ((end = buffer.indexOf('\n\n')) >= 0) {
-        const frame = buffer.slice(0, end)
-        buffer = buffer.slice(end + 2)
-        const event = frame.split('\n').find((line) => line.startsWith('event:'))?.slice(6).trim() || 'message'
-        const raw = frame.split('\n').filter((line) => line.startsWith('data:')).map((line) => line.slice(5).trim()).join('\n')
-        if (!raw) continue
-        const data = JSON.parse(raw)
-        onEvent(event, data)
-        if (event === 'done') terminal = true
-        if (event === 'error') throw new Error(data.error || 'Inference stream error')
-      }
+  let pending = ''
+  let done = false
+  for (;;) {
+    const { value, done: eof } = await reader.read()
+    if (eof) break
+    pending += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n')
+    let cut: number
+    while ((cut = pending.indexOf('\n\n')) !== -1) {
+      const block = pending.slice(0, cut)
+      pending = pending.slice(cut + 2)
+      const event = block.split('\n').find(x => x.startsWith('event:'))?.slice(6).trim() || 'message'
+      const data = block.split('\n').filter(x => x.startsWith('data:')).map(x => x.slice(5).trimStart()).join('\n')
+      if (event === 'token') { const value = JSON.parse(data); onToken(value.text || '') }
+      if (event === 'error') { throw new Error(JSON.parse(data).error || 'Inference interrupted') }
+      if (event === 'done') done = true
     }
-    if (!terminal) throw new Error('Inference stream ended before completion')
-  } finally {
-    reader.releaseLock()
   }
+  if (!done) throw new Error('Inference stream ended without final settlement')
+}
+export function unitsToUsd(n: number | null | undefined): string {return `$${((n || 0) / 1e9).toFixed(6)}`}
+export function usdToUnits(text: string): number {
+  if (!/^\d+(\.\d{1,9})?$/.test(text)) throw new Error('Enter USD amount with up to 9 decimal places')
+  const [a,b=''] = text.split('.')
+  const n = BigInt(a) * 1000000000n + BigInt((b + '000000000').slice(0,9))
+  if (n > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error('Amount too large for the web form')
+  return Number(n)
 }

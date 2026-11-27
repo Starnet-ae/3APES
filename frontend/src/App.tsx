@@ -1,226 +1,76 @@
-import { FormEvent, KeyboardEvent, useEffect, useState } from 'react'
-import { api, setSessionToken, hasSession, streamMessage, type ApiKey, type Chat, type ChatDetail, type Message, type Model } from './api'
-import ReactMarkdown from 'react-markdown'
-import remarkGfm from 'remark-gfm'
-import remarkBreaks from 'remark-breaks'
+import { useCallback, useEffect, useState, type FormEvent } from 'react'
+import { api, hasSession, post, put, setSession, streamChat, unitsToUsd, usdToUnits } from './api'
 
-type View = 'router' | 'api'
+type User = { id: string; email: string; role: 'admin' | 'user' }
+type Wallet = { balance_units: number; reserved_units: number; available_units: number }
+type Model = { id: string; display_name: string; capability: string; input_rate_nusd_per_million: number; output_rate_nusd_per_million: number }
+type Chat = { id: string; title: string; created_at: number }
+type Message = { id: string; role: string; content: string; model?: string; status: string }
+type Key = { id: string; label: string; prefix: string; created_at: number; revoked_at: number | null; expires_at: number | null }
+type Ledger = { id: string; kind: string; amount_units: number; reason: string; created_at: number }
+type Usage = { id: string; model: string; status: string; created_at: number; charge_units?: number; input_tokens?: number; output_tokens?: number }
+type AdminUser = { id: string; email: string; role: string; disabled: boolean; balance_units: number; reserved_units: number }
+type AdminModel = { id: string; provider_id: string; display_name: string; capability: string; available: number; enabled: number; max_input_tokens: number; max_output_tokens: number; provider_caps_verified: number }
+type Tab = 'Chat' | 'Models' | 'API keys' | 'Playground' | 'Usage' | 'Docs' | 'Settings' | 'Admin'
+const nav: Tab[] = ['Chat', 'Models', 'API keys', 'Playground', 'Usage', 'Docs', 'Settings', 'Admin']
+function errMsg(e: unknown) { return e instanceof Error ? e.message : String(e) }
+function date(v: number) { return new Date(v * 1000).toLocaleString() }
+function RequestHint({ text }: { text: string }) { return <p className="muted small">{text}</p> }
 
-function Logo() {
-  return <div className="brand-lockup"><div className="logo-mark"><span/><span/><span/></div><div><div className="brand-name">3apes</div><div className="brand-subtitle">Confidential AI Router</div></div></div>
-}
-function TrustStatus() {
-  return <div className="trust-warning" title="HTTPS is not remote attestation. This MVP does not yet verify TDX quotes or model attestations.">Attestation not verified</div>
-}
-type AuthMode = 'login' | 'register' | 'forgot' | 'reset'
-function AuthScreen({ onLogin }: { onLogin: (email: string) => void }) {
-  // The token travels in the URL fragment, not in the HTTP request to Cloudflare.
-  const [resetToken] = useState(() => new URLSearchParams(window.location.hash.split('?')[1] || '').get('token') || '')
-  const [mode, setMode] = useState<AuthMode>(resetToken ? 'reset' : 'login')
-  const [email, setEmail] = useState('')
-  const [password, setPassword] = useState('')
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState('')
-  const [notice, setNotice] = useState('')
-  useEffect(() => {
-    if (resetToken) window.history.replaceState(null, '', window.location.pathname + window.location.search)
-  }, [resetToken])
-  function switchMode(next: AuthMode) { setMode(next); setError(''); setNotice(''); setPassword('') }
+function Auth({ onReady }: { onReady: () => void }) {
+  const [email, setEmail] = useState(''), [password, setPassword] = useState(''), [register, setRegister] = useState(false), [error, setError] = useState(''), [busy, setBusy] = useState(false)
   async function submit(e: FormEvent) {
-    e.preventDefault()
-    setBusy(true); setError(''); setNotice('')
+    e.preventDefault(); setError(''); setBusy(true)
     try {
-      if (mode === 'forgot') {
-        const result = await api<{message:string}>('/api/auth/forgot-password', {method:'POST',body:JSON.stringify({email})})
-        setNotice(result.message)
-      } else if (mode === 'reset') {
-        await api('/api/auth/reset-password', {method:'POST',body:JSON.stringify({token:resetToken,password})})
-        setNotice('Your password was changed. You can sign in with your new password.')
-        setMode('login'); setPassword('')
-      } else {
-        if (mode === 'register') await api('/api/auth/register', {method:'POST',body:JSON.stringify({email,password})})
-        const session = await api<{token:string;email:string}>('/api/auth/login', {method:'POST',body:JSON.stringify({email,password})})
-        setSessionToken(session.token); onLogin(session.email)
-      }
-    } catch(e) {setError(e instanceof Error ? e.message : 'Request failed. Please try again.')}
-    finally {setBusy(false)}
+      if (register) { await post('/api/auth/register', { email, password }); setRegister(false); setError('Account created. Now sign in.'); return }
+      const x = await post<{token: string}>('/api/auth/login', { email, password }); setSession(x.token); onReady()
+    } catch (e) { setError(errMsg(e)) } finally { setBusy(false) }
   }
-  return <div className="auth-background"><div className="auth-layout">
-    <section className="auth-story" aria-label="What is 3apes">
-      <Logo/>
-      <div className="auth-story-content">
-        <div className="auth-kicker">PRIVATE AI · OPEN MODELS</div>
-        <h1>Ask AI questions.<br/><span>Keep control of your data.</span></h1>
-        <p className="auth-lead">3apes gives you access to open-weight AI models through protected computing environments called <strong>Trusted Execution Environments (TEEs)</strong>.</p>
-        <div className="auth-points">
-          <div><strong>What makes it different?</strong><p>Typical AI services ask you to trust their policies about how they handle your data. TEEs add hardware-backed protection while your request is processed.</p></div>
-          <div><strong>Trust evidence, not just promises.</strong><p>TEE technology allows independent checks of the software running inside the protected environment. Hardware attestation offers a way to verify those claims.</p></div>
-          <div><strong>Choose your AI model.</strong><p>Pick from the models Phala makes available, all in one straightforward chat interface.</p></div>
-        </div>
-      </div>
-      <p className="auth-transparency">Important: Independent verification of 3apes and the inference path is still being developed. This release does not yet offer end-to-end cryptographic verification.</p>
-    </section>
-    <section className="auth-card" aria-label="3apes account">
-      <div className="auth-card-head"><div className="eyebrow">YOUR PRIVATE AI WORKSPACE</div><h2>{mode==='register'?'Create an account':mode==='forgot'?'Forgot your password?':mode==='reset'?'Choose a new password':'Welcome back'}</h2>
-        <p>{mode==='forgot'?'Enter your account email and we will send you a secure reset link.':mode==='reset'?'Your new password must be at least 12 characters.':mode==='register'?'Create your 3apes account to start chatting.':'Sign in to access your conversations and models.'}</p></div>
-      <form className="auth-form" onSubmit={submit}>
-        {mode!=='reset'&&<label>Email address<input type="email" required autoComplete="email" value={email} onChange={e=>setEmail(e.target.value)} placeholder="you@example.com"/></label>}
-        {mode!=='forgot'&&<label>{mode==='reset'?'New password':'Password'}<input type="password" minLength={mode==='login'?undefined:12} maxLength={128} required autoComplete={mode==='login'?'current-password':'new-password'} value={password} onChange={e=>setPassword(e.target.value)} placeholder={mode==='login'?'Enter your password':'At least 12 characters'}/></label>}
-        {error&&<div className="error-text" role="alert">{error}</div>}
-        {notice&&<div className="auth-notice" role="status">{notice}</div>}
-        <button className="primary-button" disabled={busy}>{busy?'Working…':mode==='forgot'?'Send reset link':mode==='reset'?'Change password':mode==='register'?'Create account':'Sign in'}</button>
-      </form>
-      <div className="auth-actions">
-        {mode==='login'&&<><button className="text-action" onClick={()=>switchMode('forgot')}>Forgot password?</button><button className="text-action" onClick={()=>switchMode('register')}>Create an account</button></>}
-        {mode==='register'&&<button className="text-action" onClick={()=>switchMode('login')}>Already have an account? Sign in</button>}
-        {mode==='forgot'&&<button className="text-action" onClick={()=>switchMode('login')}>Back to sign in</button>}
-        {mode==='reset'&&<button className="text-action" onClick={()=>switchMode('login')}>Back to sign in</button>}
-      </div>
-      <p className="auth-card-footnote">Protected infrastructure, transparent verification status. Never share your password or reset link.</p>
-    </section>
-  </div></div>
+  return <div className="auth-bg"><div className="auth-card"><div className="brand big">3<span>apes</span><span className="brand-dot">.</span></div><p className="eyebrow">PRIVATE AI ROUTER</p><h1>{register ? 'Create an account' : 'Welcome back'}</h1><RequestHint text="One account for Chat and Developer API. Credits are shared."/><form onSubmit={submit}><label>Email<input type="email" required value={email} onChange={e=>setEmail(e.target.value)} placeholder="you@example.com" /></label><label>Password<input type="password" minLength={register?12:1} required value={password} onChange={e=>setPassword(e.target.value)} placeholder="Your password" /></label><button disabled={busy} className="primary" type="submit">{busy?'Working…':register?'Create account':'Sign in'}</button></form>{error&&<p className="notice">{error}</p>}<button className="link" onClick={()=>{setRegister(!register);setError('')}}>{register?'Already have an account? Sign in':'Create account'}</button><p className="security-notice">TEE attestation and browser encryption are not verified in this build.</p></div></div>
 }
 
-function RouterView() {
-  const [chats, setChats] = useState<Chat[]>([])
-  const [activeId, setActiveId] = useState<string>('')
-  const [messages, setMessages] = useState<Message[]>([])
-  const [models, setModels] = useState<Model[]>([])
-  const [modelId, setModelId] = useState(() => localStorage.getItem('threeapes_model_id') || '')
-  const [modelSearch, setModelSearch] = useState('')
-  const [prompt, setPrompt] = useState('')
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState('')
-  const [lastModel, setLastModel] = useState('None yet')
-
-  useEffect(() => {
-    void Promise.all([api<Chat[]>('/api/chats'), api<{models:Model[]}>('/api/models')]).then(([list,m]) => {
-      setChats(list); setModels(m.models)
-      setModelId(previous => {
-        const selected = m.models.find(x => x.id === previous)?.id || m.models[0]?.id || ''
-        if (selected) localStorage.setItem('threeapes_model_id', selected)
-        return selected
-      })
-
-    }).catch(e => setError(e.message))
-  }, [])
-  async function openChat(chatId: string) {
-    if (busy) return
-    setError('')
+function ChatView({ models, refreshWallet }: { models: Model[]; refreshWallet: () => void }) {
+  const [chats, setChats] = useState<Chat[]>([]), [active, setActive] = useState(''), [messages, setMessages] = useState<Message[]>([]), [prompt, setPrompt] = useState(''), [model, setModel] = useState(''), [busy, setBusy] = useState(false), [error, setError] = useState('')
+  const loadChats = useCallback(async () => {const result = await api<{chats: Chat[]}>('/api/chats');setChats(result.chats)}, [])
+  useEffect(()=>{void loadChats().catch(e=>setError(errMsg(e)))},[loadChats])
+  useEffect(()=>{if (!model && models.length) setModel(models[0].id)},[models,model])
+  async function openChat(id: string) {setActive(id); const r = await api<{messages: Message[]}>(`/api/chats/${encodeURIComponent(id)}`); setMessages(r.messages)}
+  async function send() {
+    const content=prompt.trim(); if (!content || !model || busy) return
+    setBusy(true); setError(''); setPrompt('')
     try {
-      const detail = await api<ChatDetail>(`/api/chats/${encodeURIComponent(chatId)}`)
-      setActiveId(chatId); setMessages(detail.messages)
-      const prevModel = [...detail.messages].reverse().find(m=>m.model)?.model
-      if (prevModel) setLastModel(prevModel)
-    } catch(e) { setError(e instanceof Error ? e.message : 'Unable to open chat') }
+      let chatId=active
+      if (!chatId) {const created=await post<Chat>('/api/chats',{title:content.slice(0,80)}); chatId=created.id;setActive(chatId);await loadChats()}
+      const uid=crypto.randomUUID(),aid=crypto.randomUUID()
+      setMessages(p=>[...p,{id:uid,role:'user',content,status:'complete'},{id:aid,role:'assistant',content:'',status:'pending',model}])
+      await streamChat(chatId,content,model,token=>setMessages(p=>p.map(m=>m.id===aid?{...m,content:m.content+token}:m)))
+      await openChat(chatId); refreshWallet()
+    }catch(e){setError(errMsg(e));refreshWallet(); if(active) await openChat(active).catch(()=>{})}finally{setBusy(false)}
   }
-  function freshChat() { if (!busy) {setActiveId('');setMessages([]);setError('')} }
-  async function removeChat(chatId: string) {
-    if (busy || !window.confirm('Delete this conversation?')) return
-    try {
-      await api(`/api/chats/${encodeURIComponent(chatId)}`, {method:'DELETE'})
-      setChats(old=>old.filter(x=>x.id!==chatId))
-      if (activeId===chatId) freshChat()
-    } catch(e) { setError(e instanceof Error ? e.message : 'Unable to delete chat') }
-  }
-  async function send(e: FormEvent) {
-    e.preventDefault()
-    if (busy || !prompt.trim()) return
-    const content = prompt.trim()
-    setBusy(true);setError('');setPrompt('')
-    try {
-      let chatId = activeId
-      if (!chatId) {
-        const c = await api<Chat>('/api/chats', {method:'POST',body:JSON.stringify({title:content.slice(0,70)})})
-        chatId = c.id;setActiveId(c.id);setChats(old=>[c,...old])
-      }
-      const nonce = Date.now().toString()
-      const userMsg: Message = {id: nonce+'u',role:'user',content,model:null,created_at:Math.floor(Date.now()/1000)}
-      const assistantMsg: Message = {id: nonce+'a',role:'assistant',content:'',model:null,created_at:Math.floor(Date.now()/1000)+1}
-      setMessages(old=>[...old,userMsg,assistantMsg])
-      await streamMessage(chatId,content,modelId,(event,data) => {
-        if (event==='meta') {
-          setLastModel(data.model)
-          setMessages(old=>old.map(m=>m.id===assistantMsg.id?{...m,model:data.model}:m))
-        }
-        if (event==='token') setMessages(old=>old.map(m=>m.id===assistantMsg.id?{...m,content:m.content+data.text}:m))
-      })
-      const detail = await api<ChatDetail>(`/api/chats/${encodeURIComponent(chatId)}`)
-      setMessages(detail.messages)
-    } catch(e) { setError(e instanceof Error ? e.message : 'Unable to send request') }
-    finally { setBusy(false) }
-  }
-  const visibleModels = models.filter(m => `${m.name} ${m.id}`.toLowerCase().includes(modelSearch.trim().toLowerCase()))
-  return <main className="router-layout">
-    <section className="chat-panel panel">
-      <div className="panel-header chat-header"><div><div className="eyebrow">PRIVATE ROUTER · MVP</div><h1>Confidential Router</h1></div><TrustStatus/></div>
-      <div className="session-toolbar"><button onClick={freshChat} disabled={busy}>+ New chat</button><select aria-label="Open conversation" value={activeId} onChange={e=>e.target.value?void openChat(e.target.value):freshChat()} disabled={busy}><option value="">New conversation</option>{chats.map(c=><option key={c.id} value={c.id}>{c.title}</option>)}</select>{activeId&&<button className="text-danger" onClick={()=>void removeChat(activeId)} disabled={busy}>Delete</button>}</div>
-      <div className="privacy-banner"><div className="privacy-icon">◈</div><div><strong>Privacy controls are being integrated.</strong><span>Check independent TEE attestations before sending sensitive prompts. This MVP does not yet verify model/TEE measurements.</span></div></div>
-      <div className="messages" aria-live="polite">
-        {messages.length===0&&<div className="blank-chat"><h2>What would you like to ask?</h2><p>Choose any available Phala model to begin.</p></div>}
-        {messages.map(m=><div key={m.id} className={`message-row ${m.role}`}><div className="message-bubble"><div className="message-label">{m.role==='user'?'YOU':'3APES'}</div>{m.role === 'assistant' ? (
-  <div className="message-markdown">
-    <ReactMarkdown remarkPlugins={[remarkGfm, remarkBreaks]}>
-      {m.content || (busy ? 'Generating…' : '')}
-    </ReactMarkdown>
-  </div>
-) : (
-  <p className="user-message-text">{m.content}</p>
-)}{m.model&&<div className="route-chip">Model: {m.model}</div>}</div></div>)}
-      </div>
-      {error&&<div className="error-text chat-error" role="alert">{error}</div>}
-      <form className="composer" onSubmit={send}><textarea aria-label="Message" placeholder="Ask privately…" value={prompt} onChange={e=>setPrompt(e.target.value)} onKeyDown={(e:KeyboardEvent<HTMLTextAreaElement>)=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();e.currentTarget.form?.requestSubmit()}}}/><div className="composer-footer"><span className="composer-security">Transport: HTTPS in production · Attestation pending</span><button className="send-button" type="submit" disabled={busy||!prompt.trim()||!modelId} aria-label="Send prompt">{busy?'…':'➜'}</button></div></form>
-    </section>
-    <aside className="router-sidebar"><section className="panel model-panel">
-      <div className="panel-header stack-header"><div><div className="eyebrow">PHALA MODEL CATALOG</div><h2>Select a model</h2></div><span className="model-count">{models.length} models</span></div>
-      <div className="model-selector-tools"><input aria-label="Search available models" placeholder="Search models…" value={modelSearch} onChange={e=>setModelSearch(e.target.value)} /></div>
-      <div className="model-list" role="radiogroup" aria-label="Available AI models">
-        {visibleModels.map(m=><button role="radio" aria-checked={modelId===m.id} key={m.id} className={`model-option ${modelId===m.id?'selected':''}`} onClick={()=>{setModelId(m.id);localStorage.setItem('threeapes_model_id',m.id)}} disabled={busy}>
-          <div className="radio"><span/></div><div className="model-copy"><div className="model-title-row"><strong>{m.name}</strong></div><p>{m.id}</p>{m.context_window&&<small>Context: {Math.round(m.context_window/1000)}K tokens</small>}</div>
-        </button>)}
-        {models.length===0&&<p className="muted-pad">No models loaded. Check Phala API availability and your backend credentials.</p>}
-        {models.length>0&&visibleModels.length===0&&<p className="muted-pad">No matching models.</p>}
-      </div>
-    </section>
-    <section className="panel route-panel"><div className="eyebrow">LAST ROUTE</div><div className="route-flow"><div className="route-node"><span className="node-dot"/><div><small>Router</small><strong>3apes Rust API</strong></div></div><div className="route-line"><span/></div><div className="route-node active-node"><span className="node-dot"/><div><small>Provider model</small><strong>{lastModel}</strong></div></div></div><div className="security-footnote">Model inference has not yet been independently verified as confidential by this application.</div></section>
-    </aside>
-  </main>
+  async function remove() {if (!active) return; await api(`/api/chats/${encodeURIComponent(active)}`,{method:'DELETE'});setActive('');setMessages([]);await loadChats()}
+  return <div className="chat-layout"><aside className="chat-history"><div className="space-between"><h3>Conversations</h3><button onClick={()=>{setActive('');setMessages([])}}>+ New</button></div><div className="history-list">{chats.map(c=><button key={c.id} className={active===c.id?'active':''} onClick={()=>void openChat(c.id)}>{c.title}</button>)}</div>{active&&<button className="danger-link" onClick={()=>void remove()}>Delete conversation</button>}</aside><div className="chat-main"><div className="chat-toolbar"><h2>Private AI Chat</h2><select aria-label="Choose model" value={model} onChange={e=>setModel(e.target.value)}>{models.map(m=><option key={m.id} value={m.id}>{m.display_name}</option>)}</select></div><div className="messages">{messages.length===0?<div className="empty"><div className="orb">◈</div><h2>What can we explore?</h2><p>Responses are routed through your configured model.</p></div>:messages.map(m=><div className={`message ${m.role}`} key={m.id}><div className="message-meta">{m.role==='user'?'You':'3apes'} {m.status==='partial'?'· incomplete':''}</div><div className="message-body">{m.content||'…'}</div></div>)}</div>{error&&<div className="notice">{error}</div>}<div className="composer"><textarea value={prompt} placeholder="Ask anything…" onChange={e=>setPrompt(e.target.value)} onKeyDown={e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();void send()}}}/><button className="primary" disabled={busy||!prompt.trim()||!model} onClick={()=>void send()}>{busy?'Streaming…':'Send ↗'}</button></div></div></div>
 }
-
-function ApiView() {
-  const [keys,setKeys]=useState<ApiKey[]>([])
-  const [keyLabel,setKeyLabel]=useState('')
-  const [newKey,setNewKey]=useState('')
-  const [models,setModels]=useState<Model[]>([])
-  const [error,setError]=useState('')
-  const [busy,setBusy]=useState(false)
-  async function refresh(){try {const [k,m]=await Promise.all([api<ApiKey[]>('/api/keys'),api<{models:Model[]}>('/api/models')]);setKeys(k);setModels(m.models)}catch(e){setError(e instanceof Error?e.message:'Unable to load API information')}}
-  useEffect(()=>{void refresh()},[])
-  async function createKey(e:FormEvent) {
-    e.preventDefault();setBusy(true);setError('')
-    try {const r=await api<{key:string}>('/api/keys',{method:'POST',body:JSON.stringify({label:keyLabel})});setNewKey(r.key);setKeyLabel('');await refresh()}
-    catch(e){setError(e instanceof Error?e.message:'Could not create key')}
-    finally{setBusy(false)}
-  }
-  async function revokeKey(id:string){if(!window.confirm('Revoke this API key?'))return;try{await api(`/api/keys/${id}`,{method:'DELETE'});await refresh()}catch(e){setError(e instanceof Error?e.message:'Could not revoke key')}}
-  return <main className="api-page"><section className="api-title-row"><div><div className="eyebrow">DEVELOPER ACCESS</div><h1>API</h1><p>Manage your API keys and view models currently returned by Phala.</p></div><TrustStatus/></section>
-    <section className="metric-grid"><div className="metric-card"><div className="metric-top">Billing</div><div className="metric-value no-prefix">Not enabled</div><div className="metric-caption">No demo credits or fabricated charges</div></div><div className="metric-card"><div className="metric-top">Model endpoints</div><div className="metric-value no-prefix">{models.length}</div><div className="metric-caption">Available through Phala</div></div><div className="metric-card"><div className="metric-top">Active API keys</div><div className="metric-value no-prefix">{keys.length}</div><div className="metric-caption">Stored as hashes in SQLite</div></div></section>
-    <section className="panel api-section"><div className="section-title-row"><div><div className="eyebrow">ACCESS</div><h2>API keys</h2><p>Secret value is shown only once at creation.</p></div></div>
-      <form className="key-form" onSubmit={createKey}><input aria-label="Key label" placeholder="Key label e.g. development" required maxLength={80} value={keyLabel} onChange={e=>setKeyLabel(e.target.value)}/><button className="primary-button" disabled={busy}>Create key</button></form>
-      {newKey&&<div className="new-key"><strong>Copy this key now. It cannot be retrieved later.</strong><code>{newKey}</code><button onClick={()=>void navigator.clipboard.writeText(newKey)}>Copy secret</button><button onClick={()=>setNewKey('')}>Dismiss</button></div>}
-      {error&&<div className="error-text" role="alert">{error}</div>}
-      <div className="table-shell"><table><thead><tr><th>Label</th><th>Prefix</th><th>Created</th><th>Last used</th><th/></tr></thead><tbody>{keys.map(k=><tr key={k.id}><td><strong>{k.label}</strong></td><td><code>{k.prefix}…</code></td><td>{new Date(k.created_at*1000).toLocaleDateString()}</td><td>{k.last_used_at?new Date(k.last_used_at*1000).toLocaleString():'Never'}</td><td><button className="text-danger" onClick={()=>void revokeKey(k.id)}>Revoke</button></td></tr>)}{keys.length===0&&<tr><td colSpan={5}>No API keys yet</td></tr>}</tbody></table></div>
-    </section><section className="panel api-section"><div className="section-title-row"><div><div className="eyebrow">MODELS</div><h2>Available inference</h2><p>Live provider model catalog. Availability and confidential-computing claims require separate verification.</p></div></div><div className="table-shell"><table><thead><tr><th>Model</th><th>Provider model ID</th><th>Attestation</th></tr></thead><tbody>{models.map(m=><tr key={m.id}><td>{m.name}</td><td><code>{m.id}</code></td><td>Not verified</td></tr>)}{models.length===0&&<tr><td colSpan={3}>No models available</td></tr>}</tbody></table></div></section>
-  </main>
+function ModelsView({models}:{models:Model[]}) {return <section><div className="section-head"><h2>Model catalog</h2><p>3apes model identifiers stay stable even if a provider changes.</p></div><div className="cards models-grid">{models.map(m=><div className="tile" key={m.id}><div className="chip">{m.capability}</div><h3>{m.display_name}</h3><code>{m.id}</code><hr/><p>Input: {unitsToUsd(m.input_rate_nusd_per_million)}/1M tokens</p><p>Output: {unitsToUsd(m.output_rate_nusd_per_million)}/1M tokens</p></div>)}</div>{models.length===0&&<div className="empty">No priced, verified-for-routing models are enabled yet. An administrator must configure models.</div>}</section>}
+function KeysView(){const [keys,setKeys]=useState<Key[]>([]),[label,setLabel]=useState('My agent'),[created,setCreated]=useState(''),[error,setError]=useState('');const load=useCallback(async()=>{setKeys((await api<{keys:Key[]}>('/api/keys')).keys)},[]);useEffect(()=>{void load().catch(e=>setError(errMsg(e)))},[load]);async function make(){setError('');try{const r=await post<{key:string}>('/api/keys',{label});setCreated(r.key);await load()}catch(e){setError(errMsg(e))}}async function revoke(id:string){await api(`/api/keys/${encodeURIComponent(id)}`,{method:'DELETE'});await load()}return <section><div className="section-head"><h2>Developer API keys</h2><p>Keys can perform inference, but cannot modify your account or grant credits.</p></div><div className="panel"><div className="inline-form"><input value={label} onChange={e=>setLabel(e.target.value)} aria-label="Key label"/><button className="primary" onClick={()=>void make()}>Generate API key</button></div>{created&&<div className="notice"><strong>Copy now — this secret will never appear again.</strong><div className="secret"><code>{created}</code><button onClick={()=>void navigator.clipboard.writeText(created)}>Copy</button></div><button className="link" onClick={()=>setCreated('')}>I have saved the key</button></div>}{error&&<div className="notice">{error}</div>}<table><thead><tr><th>Label</th><th>Prefix</th><th>Status</th><th/></tr></thead><tbody>{keys.map(k=><tr key={k.id}><td>{k.label}</td><td><code>{k.prefix}</code></td><td>{k.revoked_at?'Revoked':'Active'}</td><td>{!k.revoked_at&&<button onClick={()=>void revoke(k.id)}>Revoke</button>}</td></tr>)}</tbody></table></div></section>}
+function Playground({models}:{models:Model[]}) {const [key,setKey]=useState(''),[model,setModel]=useState(''),[prompt,setPrompt]=useState('Hello from 3apes'),[reply,setReply]=useState(''),[error,setError]=useState(''),[busy,setBusy]=useState(false);useEffect(()=>{if (!model&&models.length)setModel(models[0].id)},[models,model]);async function run(){setError('');setBusy(true);setReply('');try{if(!key.trim())throw new Error('Paste an API key to run');const result=await post('/v1/chat/completions',{model,stream:false,messages:[{role:'user',content:prompt}]},key);setReply(JSON.stringify(result,null,2))}catch(e){setError(errMsg(e))}finally{setBusy(false)}}return <section><div className="section-head"><h2>Developer Playground</h2><p>Stateless requests. Prompts, API keys, and results are kept only in this page's memory.</p></div><div className="panel stack"><label>Developer API key<input type="password" placeholder="3a_..." value={key} onChange={e=>setKey(e.target.value)} autoComplete="off"/></label><label>Model<select value={model} onChange={e=>setModel(e.target.value)}>{models.filter(m=>m.capability==='chat').map(m=><option key={m.id} value={m.id}>{m.display_name}</option>)}</select></label><label>User prompt<textarea rows={4} value={prompt} onChange={e=>setPrompt(e.target.value)}/></label><button className="primary" disabled={busy||!model} onClick={()=>void run()}>{busy?'Running…':'Run API request'}</button>{error&&<div className="notice">{error}</div>}{reply&&<pre className="output">{reply}</pre>}<RequestHint text="Tool calls are returned as data. 3apes does not execute tools or host MCP/agents."/></div></section>}
+function UsageView(){const [data,setData]=useState<Usage[]>([]),[ledger,setLedger]=useState<Ledger[]>([]),[error,setError]=useState('');useEffect(()=>{void Promise.all([api<{data:Usage[]}>('/api/usage'),api<{entries:Ledger[]}>('/api/ledger')]).then(([u,l])=>{setData(u.data);setLedger(l.entries)}).catch(e=>setError(errMsg(e)))},[]);return <section><div className="section-head"><h2>Usage & credits</h2><p>All charges use immutable price snapshots and provider-reported usage.</p></div>{error&&<div className="notice">{error}</div>}<div className="panel"><h3>Recent inference requests</h3><div className="table-scroll"><table><thead><tr><th>Time</th><th>Model</th><th>State</th><th>Tokens in/out</th><th>Charge</th></tr></thead><tbody>{data.map(x=><tr key={x.id}><td>{date(x.created_at)}</td><td><code>{x.model}</code></td><td>{x.status}</td><td>{x.input_tokens??'—'} / {x.output_tokens??'—'}</td><td>{x.charge_units==null?'Pending':unitsToUsd(x.charge_units)}</td></tr>)}</tbody></table></div><h3>Credit ledger</h3><div className="table-scroll"><table><thead><tr><th>Time</th><th>Type</th><th>Amount</th><th>Reason</th></tr></thead><tbody>{ledger.map(x=><tr key={x.id}><td>{date(x.created_at)}</td><td>{x.kind}</td><td>{unitsToUsd(x.amount_units)}</td><td>{x.reason}</td></tr>)}</tbody></table></div></div></section>}
+function DocsView(){return <section><div className="section-head"><h2>Developer documentation</h2><p>OpenAI-compatible chat endpoint · the developer remains responsible for tool execution.</p></div><div className="panel stack"><h3>Base URL</h3><pre className="output">https://api.3apes.ai/v1</pre><h3>Example: non-streaming</h3><pre className="output">{`curl https://api.3apes.ai/v1/chat/completions \\\n  -H 'Authorization: Bearer 3a_YOUR_API_KEY' \\\n  -H 'Content-Type: application/json' \\\n  -d '{"model":"3apes/m-YOUR_MODEL","messages":[{"role":"user","content":"Hello"}],"stream":false}'`}</pre><p>Supported: <code>POST /v1/chat/completions</code>, <code>GET /v1/models</code>, <code>GET /v1/usage</code>. Chat accepts tool-call schemas and passes through tool-call deltas; it does not execute tools.</p><p>Requests require sufficient prepaid balance. Inference is disabled by default until the deployment security gate is addressed.</p><p>For the full architecture and security limitations, see the Markdown files in the repository's <code>docs/</code> directory.</p></div></section>}
+function SettingsView({user}:{user:User}){const [security,setSecurity]=useState<Record<string,unknown>>({});useEffect(()=>{void api<Record<string,unknown>>('/api/security/status').then(setSecurity).catch(()=>{})},[]);return <section><div className="section-head"><h2>Settings & trust</h2><p>Security assertions must be backed by independent evidence.</p></div><div className="panel stack"><p><strong>Account:</strong> {user.email}</p><p><strong>Role:</strong> {user.role}</p><p><strong>Browser-to-TDX encryption:</strong> {security.browser_hpke_enabled?'Enabled':'Not implemented'}</p><p><strong>TDX attestation:</strong> {security.attestation_verified?'Verified':'NOT VERIFIED'}</p><p><strong>Downstream attestation:</strong> {security.downstream_attestation_verified?'Verified':'NOT VERIFIED'}</p><p className="notice">Do not send sensitive information through this build under the assumption of verified TEE-only access.</p></div></section>}
+function AdminView(){const [users,setUsers]=useState<AdminUser[]>([]),[models,setModels]=useState<AdminModel[]>([]),[userId,setUserId]=useState(''),[amount,setAmount]=useState('10'),[reason,setReason]=useState('Manual credit grant'),[message,setMessage]=useState(''),[selected,setSelected]=useState(''),[modelForm,setModelForm]=useState({display_name:'',capability:'chat',enabled:false,max_input_tokens:'8192',max_output_tokens:'2048',provider_caps_verified:false}),[price,setPrice]=useState({input:'0.50',output:'1.50',markup:'20'}),[unresolved,setUnresolved]=useState<Array<{id:string;model:string;reserved_units:number}>>([])
+  const load=useCallback(async()=>{const [a,b,c]=await Promise.all([api<{users:AdminUser[]}>('/api/admin/users'),api<{models:AdminModel[]}>('/api/admin/models'),api<{requests:Array<{id:string;model:string;reserved_units:number}>}>('/api/admin/reconciliation')]);setUsers(a.users);setModels(b.models);setUnresolved(c.requests);setUserId(v=>v||a.users[0]?.id||'')},[])
+  useEffect(()=>{void load().catch(e=>setMessage(errMsg(e)))},[load])
+  async function grant(){try{await post('/api/admin/credits/grant',{user_id:userId,amount_units:usdToUnits(amount),reason,idempotency_key:crypto.randomUUID()});setMessage('Credit grant committed and recorded in the ledger');await load()}catch(e){setMessage(errMsg(e))}}
+  async function refresh(){try{const x=await post<{refreshed:number}>('/api/admin/models/refresh',{});setMessage(`Provider catalog refreshed: ${x.refreshed} models`);await load()}catch(e){setMessage(errMsg(e))}}
+  function pick(id:string){setSelected(id);const m=models.find(x=>x.id===id);if(m)setModelForm({display_name:m.display_name,capability:m.capability,enabled:!!m.enabled,max_input_tokens:String(m.max_input_tokens||8192),max_output_tokens:String(m.max_output_tokens||2048),provider_caps_verified:!!m.provider_caps_verified})}
+  async function configure(){try{await put(`/api/admin/models/${encodeURIComponent(selected)}`,{...modelForm,max_input_tokens:Number(modelForm.max_input_tokens),max_output_tokens:Number(modelForm.max_output_tokens)});setMessage('Model configuration saved');await load()}catch(e){setMessage(errMsg(e))}}
+  async function setPricing(){try{await post(`/api/admin/models/${encodeURIComponent(selected)}/price`,{provider_input_rate:usdToUnits(price.input),provider_output_rate:usdToUnits(price.output),markup_bps:Math.round(Number(price.markup)*100),customer_input_override:null,customer_output_override:null});setMessage('Immutable pricing version created');await load()}catch(e){setMessage(errMsg(e))}}
+  return <section><div className="section-head"><h2>Administration</h2><p>Backend-enforced admin role. All credit grants create audit ledger entries.</p></div>{message&&<div className="notice">{message}</div>}<div className="panel stack"><h3>Grant USD credits</h3><div className="form-grid"><label>User<select value={userId} onChange={e=>setUserId(e.target.value)}>{users.map(u=><option key={u.id} value={u.id}>{u.email}</option>)}</select></label><label>USD amount<input value={amount} onChange={e=>setAmount(e.target.value)}/></label><label>Reason<input value={reason} onChange={e=>setReason(e.target.value)}/></label></div><button className="primary" onClick={()=>void grant()}>Grant credits</button><h3>Accounts</h3><div className="table-scroll"><table><thead><tr><th>Account</th><th>Role</th><th>Balance</th><th>Reserved</th></tr></thead><tbody>{users.map(u=><tr key={u.id}><td>{u.email}</td><td>{u.role}</td><td>{unitsToUsd(u.balance_units)}</td><td>{unitsToUsd(u.reserved_units)}</td></tr>)}</tbody></table></div></div><div className="panel stack"><div className="space-between"><h3>Provider models</h3><button onClick={()=>void refresh()}>Refresh from Phala</button></div><RequestHint text="Catalog discovery does not prove token caps or TEE attestation. Verify caps independently before enabling billing."/><label>Select model<select value={selected} onChange={e=>pick(e.target.value)}><option value="">Choose model</option>{models.map(m=><option key={m.id} value={m.id}>{m.display_name} · {m.id}</option>)}</select></label>{selected&&<><div className="form-grid"><label>Public model name<input value={modelForm.display_name} onChange={e=>setModelForm({...modelForm,display_name:e.target.value})}/></label><label>Capability<select value={modelForm.capability} onChange={e=>setModelForm({...modelForm,capability:e.target.value})}><option value="chat">Chat</option><option value="embedding">Embedding</option><option value="image">Image</option><option value="audio">Audio</option></select></label><label>Max input tokens<input type="number" value={modelForm.max_input_tokens} onChange={e=>setModelForm({...modelForm,max_input_tokens:e.target.value})}/></label><label>Max output tokens<input type="number" value={modelForm.max_output_tokens} onChange={e=>setModelForm({...modelForm,max_output_tokens:e.target.value})}/></label></div><label className="check"><input type="checkbox" checked={modelForm.provider_caps_verified} onChange={e=>setModelForm({...modelForm,provider_caps_verified:e.target.checked})}/> Provider token-cap contract independently verified</label><label className="check"><input type="checkbox" checked={modelForm.enabled} onChange={e=>setModelForm({...modelForm,enabled:e.target.checked})}/> Enable model</label><button onClick={()=>void configure()}>Save model configuration</button><h3>Pricing per 1M tokens</h3><div className="form-grid"><label>Provider input USD<input value={price.input} onChange={e=>setPrice({...price,input:e.target.value})}/></label><label>Provider output USD<input value={price.output} onChange={e=>setPrice({...price,output:e.target.value})}/></label><label>Markup %<input value={price.markup} onChange={e=>setPrice({...price,markup:e.target.value})}/></label></div><button onClick={()=>void setPricing()}>Publish new pricing version</button></>}</div><div className="panel"><h3>Reconciliation required ({unresolved.length})</h3><RequestHint text="Never manually refund an unresolved reservation without verified provider metering and an audited correction procedure."/>{unresolved.map(x=><p key={x.id}><code>{x.id}</code> · {x.model} · {unitsToUsd(x.reserved_units)} reserved</p>)}</div></section>
 }
-
-export default function App() {
-  const [email,setEmail]=useState('')
-  const [loading,setLoading]=useState(hasSession())
-  const [view,setView]=useState<View>('router')
-  useEffect(()=>{if(hasSession())void api<{email:string}>('/api/auth/me').then(r=>setEmail(r.email)).catch(()=>setSessionToken('')).finally(()=>setLoading(false))},[])
-  async function logout(){try{await api('/api/auth/logout',{method:'POST'})}catch{}setSessionToken('');setEmail('')}
-  if(loading) return <div className="auth-background">Checking session…</div>
-  if(!email)return <AuthScreen onLogin={setEmail}/>
-  return <div className="app-shell"><header className="topbar"><Logo/><nav className="main-nav" aria-label="Primary"><button className={view==='router'?'active':''} onClick={()=>setView('router')}>Router</button><button className={view==='api'?'active':''} onClick={()=>setView('api')}>API</button></nav><div className="topbar-actions"><span className="user-email">{email}</span><button className="docs-button" onClick={()=>void logout()}>Sign out</button></div></header><div className="page-frame">{view==='router'?<RouterView/>:<ApiView/>}</div></div>
+export default function App(){const [signed,setSigned]=useState(hasSession()),[user,setUser]=useState<User|null>(null),[tab,setTab]=useState<Tab>('Chat'),[models,setModels]=useState<Model[]>([]),[wallet,setWallet]=useState<Wallet|null>(null),[error,setError]=useState('');
+  const load=useCallback(async()=>{const [u,w]=await Promise.all([api<User>('/api/auth/me'),api<Wallet>('/api/wallet')]);setUser(u);setWallet(w);try{const m=await api<{models:Model[]}>('/api/models');setModels(m.models);setError('')}catch(e){setModels([]);setError('Model catalog unavailable: '+errMsg(e))}},[])
+  const refreshWallet=useCallback(()=>{void api<Wallet>('/api/wallet').then(setWallet).catch(()=>{})},[])
+  useEffect(()=>{if(signed)void load().catch(e=>{setError(errMsg(e));if(errMsg(e).includes('Authentication')){setSession('');setSigned(false)}})},[signed,load])
+  function logout(){void api('/api/auth/logout',{method:'POST'}).catch(()=>{});setSession('');setSigned(false);setUser(null)}
+  if(!signed)return <Auth onReady={()=>setSigned(true)}/>
+  return <div className="shell"><aside className="sidebar"><div className="brand">3<span>apes</span><span className="brand-dot">.</span></div><div className="eyebrow">PRIVATE AI ROUTER</div><nav>{nav.filter(x=>x!=='Admin'||user?.role==='admin').map(n=><button key={n} className={tab===n?'active':''} onClick={()=>{setTab(n);if(n==='Models')void load().catch(e=>setError(errMsg(e)))}}><span className="nav-icon">{({Chat:'◈',Models:'▤','API keys':'⌘',Playground:'◇',Usage:'▥',Docs:'≡',Settings:'⚙',Admin:'⊞'} as Record<Tab,string>)[n]}</span>{n}</button>)}</nav><div className="sidebar-foot"><div className="wallet-card"><span className="eyebrow">AVAILABLE CREDIT</span><strong>{wallet?unitsToUsd(wallet.available_units):'—'}</strong><small>{wallet?`${unitsToUsd(wallet.reserved_units)} reserved`:'Loading wallet'}</small></div><div className="account"><div className="avatar">{user?.email.slice(0,1).toUpperCase()||'U'}</div><div className="account-name">{user?.email||'Loading…'}<small>{user?.role}</small></div><button title="Sign out" onClick={logout}>↪</button></div></div></aside><main className="main"><div className="topbar"><span>3apes / {tab}</span><div className="trust">● TDX NOT VERIFIED · HPKE NOT ENABLED</div></div>{error&&<div className="notice">{error}</div>}<div className="content">{tab==='Chat'&&<ChatView models={models.filter(m=>m.capability==='chat')} refreshWallet={refreshWallet}/>}{tab==='Models'&&<ModelsView models={models}/ >}{tab==='API keys'&&<KeysView/>}{tab==='Playground'&&<Playground models={models}/ >}{tab==='Usage'&&<UsageView/>}{tab==='Docs'&&<DocsView/>}{tab==='Settings'&&user&&<SettingsView user={user}/ >}{tab==='Admin'&&user?.role==='admin'&&<AdminView/>}</div></main></div>
 }

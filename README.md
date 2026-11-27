@@ -1,166 +1,91 @@
-# 3apes MVP — Rust API + SQLite + React frontend
+# 3apes Next
 
-This is a **working-source MVP scaffold based on the earlier 3apes React prototype**, NOT a byte-for-byte modification of the user's Mac repository. The real Mac backend source (`routes.rs`, `db.rs`, `phala.rs`, etc.) was not supplied. Do not overwrite it without reviewing differences. This starter preserves the prior interface style and replaces mock chat responses and fake balances with API calls.
+> **Phase 1 verification checkpoint:** See [`docs/PHASE1_BUILD_BASELINE.md`](docs/PHASE1_BUILD_BASELINE.md), [`docs/ARCHITECTURE_QA.md`](docs/ARCHITECTURE_QA.md), and [`docs/IMPLEMENTATION_AUDIT.md`](docs/IMPLEMENTATION_AUDIT.md). This code is NOT attested or approved for confidential production use.
+ — Confidential AI Router (implementation repository)
 
-## 1. Architecture
+**Status: IMPLEMENTATION CANDIDATE, NOT A VERIFIED CONFIDENTIAL PRODUCTION RELEASE.**
 
-```
-Browser -> https://3apes.ai (Cloudflare Pages: frontend/)
-        -> https://api.3apes.ai (Phala CVM: backend/ Docker image)
-            -> SQLite /data/3apes.db (persistent named Docker volume)
-            -> configured external OpenAI-compatible LLM endpoint over HTTPS
-```
+This is a fresh Rust/Axum + SQLite + React/Vite monorepo for the **new** 3apes platform. It is NOT a drop-in rewrite of the previous Mac app or the October MVP. Review and merge intentionally before pushing over any existing branch. The project implements a meaningful amount of the agreed account, billing, model-registry and inference design, and provides executable interfaces for running it. **The Intel TDX/HPKE attestation pipeline and confidential-browser session are still unimplemented, so inference is disabled by default.** Do not collect production customer payment or sensitive private prompts on the assumption of verified TEE confidentiality.
 
-SQLite is local to the backend. At startup SQLx opens/creates `/data/3apes.db`, applies `backend/migrations/0001_init.sql`, and reopens the same volume on restarts. There is no PostgreSQL and no standalone database service.
+## Start here
 
-**Security:** neither the frontend nor backend currently implements **remote attestation verification**. It must not show a "Verified TEE" trust claim. TLS to a provider alone is not enough to verify its TEE. This scaffold has no payments, credit accounting, price verification, dedicated secret manager, backups, or billing. Browser login tokens are stored in `sessionStorage` for ease of testing; replace with a more robust production session design before broad public rollout. Enable public registration only intentionally.
+1. [`docs/IMPLEMENTATION_STATUS.md`](docs/IMPLEMENTATION_STATUS.md) — exact implementation matrix and launch blockers.
+2. [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — the agreed system topology and architecture boundaries.
+3. [`docs/SECURITY_AND_ATTESTATION.md`](docs/SECURITY_AND_ATTESTATION.md) — cryptographic design, real attestation verification requirements, fail-closed limitations.
+4. [`docs/BILLING.md`](docs/BILLING.md) — one USD wallet, price snapshots, strict prepaid billing, recovery, caveats.
+5. [`docs/API.md`](docs/API.md) — HTTP contract and examples.
+6. [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) — build, image publication, Cloudflare, Phala, manual rollout.
+7. [`docs/OPERATIONS.md`](docs/OPERATIONS.md) — monitoring, test/recovery plan, database retention and lost-volume risk.
+8. [`docs/DECISIONS.md`](docs/DECISIONS.md) — agreed architecture decision log.
+9. [`docs/RUST_GUIDE.md`](docs/RUST_GUIDE.md) — line-by-line commented Rust examples explaining what was implemented.
 
-## 2. File layout
+## Repository layout
 
-```
-3apes-mvp/
-├── backend/
-│   ├── src/main.rs            # Actual Rust Axum API
-│   ├── migrations/0001_init.sql
-│   ├── Cargo.toml
-│   ├── Dockerfile             # Linux AMD64 container
-│   └── .env.example
-├── frontend/
-│   ├── src/App.tsx             # Actual React frontend
-│   ├── src/api.ts              # Auth, chat, API-key, SSE fetch wrapper
-│   ├── src/styles.css         # Adapted from previous 3apes UI
-│   ├── package.json
-│   └── .env.example
-├── deploy/
-│   ├── compose.local.yaml     # Local Docker test
-│   ├── compose.yaml           # Phala deployment, pinned GHCR image
-│   └── phala.env.example
-└── .github/workflows/router-image.yml
+```text
+backend/
+  src/{main,core,auth,models,billing,inference}.rs
+  migrations/0001_init.sql
+  Dockerfile
+frontend/
+  src/{App.tsx,api.ts,styles.css,main.tsx}
+deploy/{compose.yaml,compose.local.yaml,.env.example}
+.github/workflows/router-image.yml
+scripts/{smoke.py,check_repository.sh}
+tests/test_sqlite_invariants.py
+docs/*.md
 ```
 
-## 3. Run on your Mac (without Docker)
+## Local development
 
-Requires a recent Rust toolchain, Node 22+, npm.
-
-Terminal A:
+Prerequisites: Rust stable, Node.js 22+, npm, SQLite runtime and optionally Docker.
 
 ```bash
+# Terminal 1: initialize backend and first admin (development only)
 cd backend
 cp .env.example .env
-# Edit .env with your provider's actual URL and model ID.
-# .env is intentionally NOT loaded automatically; export environment variables:
+# Edit .env. The backend does not automatically read the file.
 set -a; source .env; set +a
+# For first local boot, supply explicit admin credentials; remove after provisioning.
+export BOOTSTRAP_ADMIN_EMAIL=admin@example.com
+export BOOTSTRAP_ADMIN_PASSWORD='REPLACE_WITH_AT_LEAST_12_RANDOM_CHARACTERS'
+cargo test
 cargo run
 ```
 
-First run creates `backend/data/3apes.db` and tables. Confirm at `http://127.0.0.1:8080/healthz`.
-
-Terminal B:
-
 ```bash
+# Terminal 2
 cd frontend
 cp .env.example .env.local
 npm install
+npm run build
 npm run dev
 ```
 
-Open http://localhost:5173 and register a demo user (only while `SIGNUP_ENABLED=true`). After creating accounts, turn registration off on the public TEE.
+Open `http://localhost:5173`. With `SIGNUP_ENABLED=false`, sign in as the bootstrapped admin. For local testing only, turn on signup temporarily to create demo accounts. The admin screen can grant credit, refresh the model catalog and configure model token caps and prices.
 
-**Provider configuration:** The backend posts JSON to `${LLM_BASE_URL}/chat/completions` using an OpenAI-compatible streaming format. Set `LLM_BASE_URL` to the API prefix, often ending in `/v1`. Set `LLM_API_KEY` only on the backend. Put actual provider model IDs in `MODEL_SMALL_ID`, `MODEL_MEDIUM_ID`, and/or `MODEL_LARGE_ID`. The frontend sees only the configured IDs. If no models are configured, it intentionally refuses prompts rather than returning a fake reply.
+In the default environment, **inference requests are denied**. `INFERENCE_ENABLED=true` is an explicit local/development bypass; setting this does **not** implement quote validation, HPKE, zero retention, or any confidentiality guarantee. The public production release gate must stay closed until the missing security pieces are implemented and verified.
 
-## 4. Local Docker validation
-
-Configure `deploy/.env` from `deploy/phala.env.example` but change `PUBLIC_ORIGIN=http://localhost:5173` and `SIGNUP_ENABLED=true`.
+### Docker local demo
 
 ```bash
+cp deploy/.env.example deploy/.env
+# Fill dev-only secrets, then:
 docker compose --env-file deploy/.env -f deploy/compose.local.yaml up --build -d
 curl http://localhost:8080/healthz
-docker compose --env-file deploy/.env -f deploy/compose.local.yaml logs -f
 ```
 
-Test a chat, restart `router`, and confirm the SQLite database persists. For example:
+Do not run `docker compose down -v` on an environment whose SQLite data must persist. Volume persistence does not equal backup.
 
-```bash
-docker compose --env-file deploy/.env -f deploy/compose.local.yaml restart router
-```
+## Scope boundaries
 
-The named local volume is `3apes_sqlite_data_local`. **Never run `docker compose down -v` if you need to keep the data.** Make a proper online SQLite backup before deleting any CVM, Docker volume, or before risky schema migrations.
+- **Implemented in source:** user credentials and isolated API keys, admin bootstrap, USD-nanodollar wallet, manual credit grants with idempotency, model discovery with stable aliases, versioned per-model pricing and markup/override rules, a chat handler, an OpenAI-style `/v1/chat/completions` route with text/tool-call passthrough and streaming, usage-derived settlement, startup reconciliation, basic React Chat/Models/API keys/Playground/Usage/Admin.
+- **Not implemented:** actual Intel DCAP quote verification, signed release-manifest policy and browser pinning, HPKE browser-to-enclave transport, cookie PoP resumption, confidential inference provider attestation checks, Phala sealed KMS integration and secret rotation, multimodal Developer API routes, production payment processing, backup/recovery service, operational alerting and complete hardware/integration testing. These are **launch blockers for the full agreed product**.
+- **Not claimed:** `https` alone does not attest a TDX workload; `INFERENCE_ENABLED=true` does not change this.
 
-## 5. GitHub and GHCR
+## Testing status
 
-Create a **private** GitHub repository and commit the code, migrations, Dockerfile and workflow (but not `.env` or database files).
+This artifact was generated without a Rust compiler or npm package access in the authoring runtime. Code and Docker builds **have not been compile-tested or run end-to-end here**. Python SQLite schema/invariant tests are included; use GitHub Actions and the repository check script to catch issues after upload. Do not interpret source presence as tested production readiness.
 
-```bash
-# From this 3apes-mvp root:
-git init
-git add .
-git status --short  # inspect for secrets / DB files
-git commit -m '3apes MVP backend and frontend'
-git branch -M main
-git remote add origin https://github.com/OWNER/REPO.git
-git push -u origin main
-```
+## User data
 
-The `.github/workflows/router-image.yml` workflow builds a linux/amd64 Docker image on pushes affecting `backend/` and publishes:
-
-```
-ghcr.io/owner/repo:sha-FULL_COMMIT_SHA
-```
-
-Use the workflow's successful image tag (or ideally pinned image digest) in `deploy/compose.yaml`. For private packages, configure Phala's private GHCR registry credentials with **read:packages** access. The Docker build doesn't clone GitHub at runtime: it downloads the **prebuilt image from GHCR**. GitHub Actions does the compiling.
-
-For reproducibility, run `cargo generate-lockfile` and commit `backend/Cargo.lock` from your Mac; then add `COPY Cargo.lock ./` after `COPY Cargo.toml ./` in Dockerfile and change build to `cargo build --release --locked`.
-
-## 6. Phala deploy
-
-1. Sign in at https://cloud.phala.com.
-2. Deploy a CVM using the **Docker Compose / Advanced** editor.
-3. Choose **2 vCPU / 4 GB RAM / 20 GB** for a light demo; increase if load requires.
-4. Copy `deploy/compose.yaml`, updating `ghcr.io/OWNER/REPO:sha-...`.
-5. Enter model credentials and configuration as **Phala encrypted environment secrets**, not source code. Configure private-image pull credentials if needed.
-6. Publish port `8080` via the supported Phala HTTPS ingress; test `GET /healthz` through the temporary Phala HTTPS endpoint.
-7. Deploy an update to the **same CVM/volume** and verify chats persist. This is persistence, not backup.
-8. Configure `api.3apes.ai` using Phala's supported custom-domain / attested ingress setup. Avoid an additional TLS-terminating proxy if you promise plaintext is visible only to the TEE. Implement and verify actual TDX report/measurement validation before making confidentiality claims.
-9. After creating demo users, set `SIGNUP_ENABLED=false` for controlled access. Restrict credentials and access to logs.
-
-## 7. Cloudflare Pages deployment
-
-1. In Cloudflare Dashboard → **Workers & Pages** → **Create application** → **Pages** → **Connect to Git**.
-2. Select the same GitHub repository.
-3. Set **Root directory = `frontend`** (this is a monorepo).
-4. Set **Build command = `npm run build`**, **Output = `dist`**, branch = `main`.
-5. Set `VITE_API_BASE_URL=https://api.3apes.ai` in Pages build environment variables.
-6. Deploy and test at the automatically assigned `*.pages.dev` hostname.
-7. Add **Custom domain `3apes.ai`** to the Pages project; follow Cloudflare DNS instructions, retaining existing MX/TXT records if applicable.
-8. The backend's `PUBLIC_ORIGIN` must match **exactly** `https://3apes.ai` to allow browser requests.
-
-Cloudflare deploys the frontend whenever `main` changes. GitHub Actions separately builds an API image when `backend/` changes. Phala is manually updated to that pinned image: **not automatic** in this MVP. Browser loads compiled React files from Cloudflare, then makes HTTPS requests to Phala. The frontend contains no provider secrets.
-
-## 8. API endpoints / what is implemented
-
-- `GET /healthz` — readiness (public)
-- `POST /api/auth/register` — optional signup, Argon2id password hashes
-- `POST /api/auth/login` — 12-hour bearer session
-- `GET /api/auth/me` and `POST /api/auth/logout`
-- `GET /api/models` — configured model tiers (does NOT claim attested)
-- `GET /api/chats`, `POST /api/chats`
-- `GET /api/chats/{chat_id}`, `DELETE /api/chats/{chat_id}`
-- `POST /api/chats/{chat_id}/messages` — upstream streaming SSE; persists user and completed assistant messages
-- `GET /api/keys`, `POST /api/keys`, `DELETE /api/keys/{key_id}` — hashed API secrets; shown only at creation
-
-### Known MVP constraints
-
-- Single SQLite DB instance; app should not be horizontally scaled across independent CVMs using this file.
-- Auto routing uses a transparent **prompt-length heuristic**, not a trained classifier.
-- Chat streaming supports **OpenAI-compatible SSE** (`choices[0].delta.content`, `[DONE]`) only.
-- An interrupted SSE can leave a user message saved without a completed assistant message.
-- There is no credit ledger, billing, payments, TEE verifier, inference receipt verifier, request quota enforcement, login throttling, database backup service, or audit log. These need implementation before a production public launch.
-- TLS/authentication ≠ TDX attestation. A backend deployed on Phala is not automatically verified in a user's browser.
-- If you want to preserve all behavior from your current Mac version (`generation.rs`, provider/Phala integrations, exact frontend screens), provide the real source and merge these deployment pieces rather than substituting this simplified backend.
-
-## Official documentation
-
-- Phala Docker Compose: https://docs.phala.com/phala-cloud/cvm/create-with-docker-compose
-- Phala private images: https://docs.phala.com/phala-cloud/cvm/create-with-private-docker-image
-- Cloudflare Pages Git integration: https://developers.cloudflare.com/pages/get-started/git-integration/
-- Cloudflare Pages monorepos: https://developers.cloudflare.com/pages/configuration/monorepos/
+The website currently persists chat plaintext in SQLite and holds bearer tokens in browser sessionStorage. This is a development baseline, *not* the agreed confidential-browser design. The Developer API does not persist request prompt/response bodies in its application database, but this cannot prove the provider or infrastructure retain nothing. No billing data or user secrets should be committed to Git.

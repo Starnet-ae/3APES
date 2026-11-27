@@ -1,0 +1,22 @@
+# Copy into Phala CVM Docker Compose editor. Never deploy with the placeholder image.
+services:
+  router:
+    image: ghcr.io/OWNER/REPO@sha256:REPLACE_WITH_VERIFIED_IMAGE_DIGEST
+    restart: unless-stopped
+    user: "10001:10001"
+    ports:
+      - "8080:8080"
+    environment:
+      BIND_ADDRESS: "0.0.0.0:8080"
+      SQLITE_PATH: "/data/3apes.db"
+      PUBLIC_ORIGIN: "https://3apes.ai"
+      SIGNUP_ENABLED: "false"
+      INFERENCE_ENABLED: "false"
+      PHALA_API_BASE_URL: "${PHALA_API_BASE_URL}"
+      PHALA_API_KEY: "${PHALA_API_KEY}"
+      RUST_LOG: "threeapes_router=info"
+    volumes:
+      - sqlite_data:/data
+volumes:
+  sqlite_data:
+    name: 3apes_next_sqlite_data

@@ -1,17 +1,65 @@
-name: Build 3apes TEE router image
+# Phase 1: validate both codebases on the development branch.
+# A successful CI run is NOT TDX attestation, security approval, or deployment.
+name: Verify 3apes Next
+
 on:
   push:
-    branches: [main]
-    paths:
-      - 'backend/**'
-      - '.github/workflows/router-image.yml'
+    branches: [main, next]
+  pull_request:
+    branches: [main, next]
   workflow_dispatch:
+
 permissions:
   contents: read
-  packages: write
+
 jobs:
-  image:
+  sqlite-invariants:
     runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify SQLite schema and accounting invariants
+        run: python3 -m unittest discover -s tests -v
+
+  rust-backend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check Rust backend type correctness
+        run: cargo check --manifest-path backend/Cargo.toml
+      - name: Run Rust unit and integration tests
+        run: cargo test --manifest-path backend/Cargo.toml --all-targets
+      # Formatting enforcement will be enabled after formatting the imported
+      # scaffold once with `cargo fmt --manifest-path backend/Cargo.toml --all`.
+
+  frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install JavaScript dependencies
+        working-directory: frontend
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci --no-audit --no-fund
+          else
+            npm install --no-audit --no-fund
+          fi
+      - name: Typecheck and build React frontend
+        working-directory: frontend
+        run: npm run build
+
+  # This publishes a build artifact, NOT a TDX-approved or deployable release.
+  # We deliberately never publish images from PRs or the development branch.
+  image:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [sqlite-invariants, rust-backend, frontend]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
@@ -20,7 +68,7 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Set lowercase image name
+      - name: Lowercase image package name
         run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
       - uses: docker/build-push-action@v6
         with:
@@ -28,3 +76,5 @@ jobs:
           platforms: linux/amd64
           push: true
           tags: ${{ env.IMAGE }}:sha-${{ github.sha }}
+
+# No production deploy step. Never put the offline release-signing key in CI.
