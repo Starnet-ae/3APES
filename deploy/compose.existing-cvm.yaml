@@ -1,0 +1,34 @@
+# Isolated acceptance deployment on the existing CVM. Do not replace the running router.
+# Use a newly created, disposable named volume, not the existing production/MVP data.
+services:
+  router:
+    image: ${ROUTER_IMAGE:?Approved immutable hardware image digest required}
+    environment:
+      APP_MODE: hardware-test
+      BIND_ADDRESS: 0.0.0.0:8080
+      PUBLIC_ORIGIN: https://3apes.ai
+      SQLITE_PATH: /data/3apes.db
+      SIGNUP_ENABLED: 'false'
+      LIVE_PROVIDER: ${LIVE_PROVIDER:-false}
+      DEVELOPER_TLS_INSIDE_TDX: 'false'
+      BOOTSTRAP_ADMIN_EMAIL: ${BOOTSTRAP_ADMIN_EMAIL:?Test administrator email required}
+      BOOTSTRAP_ADMIN_PASSWORD_FILE: /run/secrets/bootstrap-password
+      PHALA_API_KEY_FILE: /run/secrets/phala-key
+      MIN_REVOCATION_EPOCH: ${MIN_REVOCATION_EPOCH:-0}
+      HOME: /tmp
+      PRIVATE_AI_PROXY_DEBUG: '0'
+    volumes:
+      - acceptance_data:/data
+      - /var/run/dstack.sock:/var/run/dstack.sock
+      - ${GUEST_RELEASE_DIR:?Guest release directory required}:/run/release:ro
+      - ${GUEST_SECRET_DIR:?Guest-only acceptance secret directory required}:/run/secrets:ro
+    expose: ['8080']
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+volumes:
+  acceptance_data:
+    external: true
+    name: ${ACCEPTANCE_VOLUME:?New empty acceptance volume required}

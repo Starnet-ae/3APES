@@ -1,68 +1,120 @@
-// 3apes Next: Rust/Axum router, SQLite prepaid billing and Phala adapter.
-// Security policy: attestation/HPKE are NOT implemented here. Inference is off
-// by default. Never market this build as a verified confidential deployment.
-mod core;
+//! Binary composition root: initialize dependencies, enforce mode, and serve.
+mod app;
 mod auth;
-mod models;
 mod billing;
+mod catalog;
+mod chat;
+mod config;
+mod database;
+mod error;
 mod inference;
+mod models;
+mod provider;
+mod routes;
+mod security;
+mod util;
 
-use axum::{http::{header,HeaderValue,Method},routing::{get,post,delete},Json,Router};
-use core::{Config,State};
-use serde_json::json;
-use sqlx::{sqlite::{SqliteConnectOptions,SqliteJournalMode,SqlitePoolOptions},SqlitePool};
-use std::{env,path::Path,sync::Arc,time::Duration};
-use tower_http::{cors::CorsLayer,trace::TraceLayer};
+// Keep the established crate-level interfaces used by domain modules.
+pub use app::{App, Config};
+pub use config::{envval, flag, read_secret};
+pub use database::database;
+pub use error::{Error, Result};
+pub use routes::router;
+use std::{net::SocketAddr, sync::Arc, time::Duration};
+pub use util::{id, now};
 
 #[tokio::main]
-async fn main()->Result<(),Box<dyn std::error::Error>>{
-    tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_|"threeapes_router=info".into())).init();
-    let path=env::var("SQLITE_PATH").unwrap_or_else(|_|"./data/3apes.db".into());
-    if let Some(parent)=Path::new(&path).parent(){std::fs::create_dir_all(parent)?;}
-    let db:SqlitePool=SqlitePoolOptions::new().max_connections(5).connect_with(
-        SqliteConnectOptions::new().filename(&path).create_if_missing(true)
-            .journal_mode(SqliteJournalMode::Wal).busy_timeout(Duration::from_secs(10)).foreign_keys(true)
-    ).await?;
-    sqlx::migrate!().run(&db).await?;
-    auth::bootstrap_admin(&db).await?;
-    billing::recover_on_start(&db).await?;
-    let cfg=Config::from_env();
-    let cors=CorsLayer::new()
-        .allow_origin(cfg.origin.parse::<HeaderValue>()?)
-        .allow_methods([Method::GET,Method::POST,Method::DELETE,Method::PUT])
-        .allow_headers([header::AUTHORIZATION,header::CONTENT_TYPE,"idempotency-key".parse::<axum::http::HeaderName>()?]);
-    // Only a connection timeout, not a total inference timeout.
-    let client=reqwest::Client::builder().connect_timeout(Duration::from_secs(20)).build()?;
-    let state=State{db,http:client,cfg:Arc::new(cfg.clone())};
-    let app=Router::new()
-        .route("/healthz",get(||async {Json(json!({"ok":true,"service":"3apes-next"}))}))
-        .route("/api/security/status",get(||async {Json(json!({"attestation_verified":false,"browser_hpke_enabled":false,"downstream_attestation_verified":false,"privacy_claim":"NOT VERIFIED"}))}))
-        .route("/api/auth/register",post(auth::register))
-        .route("/api/auth/login",post(auth::login))
-        .route("/api/auth/me",get(auth::me))
-        .route("/api/auth/logout",post(auth::logout))
-        .route("/api/keys",get(auth::list_keys).post(auth::create_key))
-        .route("/api/keys/{key_id}",delete(auth::revoke_key))
-        .route("/api/wallet",get(billing::wallet))
-        .route("/api/ledger",get(billing::ledger))
-        .route("/api/usage",get(billing::usage_account))
-        .route("/api/models",get(models::public_models))
-        .route("/api/chats",get(inference::chats).post(inference::new_chat))
-        .route("/api/chats/{id}",get(inference::chat_detail).delete(inference::delete_chat))
-        .route("/api/chats/{id}/messages",post(inference::send_chat))
-        .route("/api/admin/users",get(billing::admin_users))
-        .route("/api/admin/credits/grant",post(billing::admin_grant))
-        .route("/api/admin/models",get(models::admin_models))
-        .route("/api/admin/models/refresh",post(models::refresh))
-        .route("/api/admin/models/{id}",axum::routing::put(models::configure))
-        .route("/api/admin/models/{id}/price",post(models::set_price))
-        .route("/api/admin/reconciliation",get(billing::admin_unresolved))
-        .route("/v1/models",get(models::public_models_api))
-        .route("/v1/chat/completions",post(inference::complete_api))
-        .route("/v1/usage",get(billing::usage_api))
-        .layer(cors).layer(TraceLayer::new_for_http()).with_state(state);
-    let listener=tokio::net::TcpListener::bind(&cfg.bind).await?;
-    tracing::info!(bind=%cfg.bind,"3apes next listening (TEE verification NOT implemented)");
-    axum::serve(listener,app).await?;
+async fn main() -> anyhow::Result<()> {
+    dotenvy::dotenv().ok();
+    // Release gate intentionally cannot be overridden by configuration.
+    let mode = envval("APP_MODE", "development");
+    anyhow::ensure!(matches!(mode.as_str(),"development"|"hardware-test"),"Production blocked pending signed hardware, provider billing and secret-release acceptance");
+    let secure = mode == "hardware-test";
+    let bind: SocketAddr = envval("BIND_ADDRESS", "127.0.0.1:8080").parse()?;
+    let origin = envval("PUBLIC_ORIGIN", "http://localhost:5173");
+    anyhow::ensure!(
+        (!secure && (origin == "http://localhost:5173" || origin == "http://127.0.0.1:5173"))
+            || (secure && origin == "https://3apes.ai"),
+        "Invalid mode/origin"
+    );
+    anyhow::ensure!(
+        bind.ip().is_loopback() || flag("ALLOW_CONTAINER_DEV_BIND") || secure,
+        "Only loopback binding allowed unless explicitly running isolated development container"
+    );
+    let path = envval("SQLITE_PATH", "data/3apes.db");
+    if let Some(p) = std::path::Path::new(&path).parent() {
+        if !p.as_os_str().is_empty() {
+            std::fs::create_dir_all(p)?;
+        }
+    }
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(format!("{path}.lock"))?;
+    fs2::FileExt::try_lock_exclusive(&lock)
+        .map_err(|_| anyhow::anyhow!("Database already used by another router"))?;
+    let db = database(&path).await?;
+    billing::recover(&db).await?;
+    anyhow::ensure!(
+        secure || !flag("LIVE_PROVIDER_DEV"),
+        "Live provider is only available inside hardware-test via PAP"
+    );
+    let live = secure && flag("LIVE_PROVIDER");
+    let provider = if live && secure {
+        Some(provider::Provider::load().await?)
+    } else {
+        None
+    };
+    if let Some(p) = &provider {
+        let _ = p.key().await?;
+    }
+    let cfg = Config {
+        origin,
+        signup: flag("SIGNUP_ENABLED"),
+        mock: !live,
+        mail_key: if secure {
+            read_secret("RESEND_API_KEY_FILE").unwrap_or_default()
+        } else {
+            envval("RESEND_API_KEY", "")
+        },
+        mail_from: envval("MAIL_FROM", ""),
+        developer_tls: secure && flag("DEVELOPER_TLS_INSIDE_TDX"),
+    };
+    let http = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let security = if secure {
+        Some(security::Security::load()?)
+    } else {
+        None
+    };
+    let s = App {
+        db,
+        http,
+        cfg: Arc::new(cfg),
+        security,
+        provider,
+        catalog_lock: Arc::new(tokio::sync::Mutex::new(())),
+    };
+    auth::bootstrap(&s).await?;
+    models::seed(&s).await?;
+    let maintenance = s.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+            let _ = billing::prune(&maintenance.db).await;
+        }
+    });
+    let listener = tokio::net::TcpListener::bind(bind).await?;
+    eprintln!("3apes {mode} candidate; listening on {bind}");
+    let routes = if secure {
+        security::public_router(s)
+    } else {
+        router(s)
+    };
+    axum::serve(listener, routes).await?;
+    drop(lock);
     Ok(())
 }

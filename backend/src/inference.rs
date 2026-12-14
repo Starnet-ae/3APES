@@ -1,231 +1,658 @@
-use crate::{auth,billing,core::{self,AppError,Result,State},models};
-use axum::{body::{Body,Bytes},extract::{Path,State as AxState},http::{header,HeaderMap,HeaderValue,StatusCode},response::{IntoResponse,Response},Json};
+//! Validate inference, reserve funds, dispatch mock/PAP and stream results.
+use crate::{
+    auth,
+    billing::{self, Reservation},
+    id, models, App, Error, Result,
+};
+use axum::{
+    extract::{Path, State},
+    http::{HeaderMap, StatusCode},
+    response::{
+        sse::{Event, Sse},
+        IntoResponse, Response,
+    },
+    Json,
+};
 use futures_util::StreamExt;
 use serde::Deserialize;
-use serde_json::{json,Value};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::convert::Infallible;
 use tokio::sync::mpsc;
+use tokio::sync::oneshot;
 use tokio_stream::wrappers::ReceiverStream;
 
 #[derive(Deserialize)]
-pub struct ChatSend { pub content:String,pub model:String,pub max_tokens:Option<i64> }
-#[derive(Deserialize)]
-pub struct NewChat { pub title:Option<String> }
-#[derive(Deserialize)]
-pub struct Completion {
-    pub model:String,pub messages:Vec<Value>,pub stream:Option<bool>,
-    pub max_tokens:Option<i64>,pub max_completion_tokens:Option<i64>,
-    pub temperature:Option<f64>,pub top_p:Option<f64>,
-    pub tools:Option<Value>,pub tool_choice:Option<Value>,
-    pub response_format:Option<Value>,
+pub struct ChatSend {
+    model: String,
+    content: String,
+    max_tokens: Option<i64>,
 }
-
-pub async fn chats(AxState(s):AxState<State>,h:HeaderMap)->Result<Json<Value>>{
-    let u=auth::require_session(&s,&h).await?;
-    let rows=sqlx::query_as::<_,(String,String,i64)>("SELECT id,title,created_at FROM chats WHERE user_id=? ORDER BY created_at DESC LIMIT 200")
-        .bind(u.id).fetch_all(&s.db).await?;
-    Ok(Json(json!({"chats":rows.into_iter().map(|(id,title,created_at)|json!({"id":id,"title":title,"created_at":created_at})).collect::<Vec<_>>()})))
+fn idem(h: &HeaderMap) -> Result<String> {
+    match h.get("idempotency-key") {
+        Some(v) => {
+            let raw = v
+                .to_str()
+                .map_err(|_| Error::bad("Invalid idempotency key"))?;
+            if raw.is_empty() || raw.len() > 128 {
+                return Err(Error::bad("Invalid idempotency key"));
+            }
+            Ok(hex::encode(Sha256::digest(raw.as_bytes())))
+        }
+        None => Ok(id()),
+    }
 }
-pub async fn new_chat(AxState(s):AxState<State>,h:HeaderMap,Json(i):Json<NewChat>)->Result<Json<Value>>{
-    let u=auth::require_session(&s,&h).await?;
-    let title=i.title.unwrap_or_else(||"New chat".to_owned());
-    let title:String=title.trim().chars().take(90).collect();
-    let title=if title.is_empty(){"New chat".to_owned()}else{title};
-    let id=core::id();
-    sqlx::query("INSERT INTO chats(id,user_id,title,created_at) VALUES(?,?,?,?)")
-        .bind(&id).bind(u.id).bind(&title).bind(core::now()).execute(&s.db).await?;
-    Ok(Json(json!({"id":id,"title":title})))
+fn request_body(mut v: Value, r: &Reservation, stream: bool) -> Value {
+    v["model"] = json!(r.model.provider_id);
+    v["max_tokens"] = json!(r.output);
+    v["stream"] = json!(stream);
+    v["provider"] = json!({"aci_verified":true,"zdr":true});
+    if stream {
+        v["stream_options"] = json!({"include_usage":true});
+    }
+    v
 }
-pub async fn chat_detail(AxState(s):AxState<State>,h:HeaderMap,Path(id):Path<String>)->Result<Json<Value>>{
-    let u=auth::require_session(&s,&h).await?;
-    let exists:Option<i64>=sqlx::query_scalar("SELECT 1 FROM chats WHERE id=? AND user_id=?")
-        .bind(&id).bind(u.id).fetch_optional(&s.db).await?;
-    if exists.is_none(){return Err(AppError::not_found())}
-    let msgs=sqlx::query_as::<_,(String,String,String,Option<String>,String,i64)>(
-        "SELECT id,role,content,model_id,status,created_at FROM messages WHERE chat_id=? ORDER BY created_at,rowid")
-        .bind(id).fetch_all(&s.db).await?;
-    Ok(Json(json!({"messages":msgs.into_iter().map(|(id,role,content,model,status,created_at)|json!({"id":id,"role":role,"content":content,"model":model,"status":status,"created_at":created_at})).collect::<Vec<_>>()})))
+fn validate(v: &Value) -> Result<(&str, i64, bool)> {
+    let o = v
+        .as_object()
+        .ok_or_else(|| Error::bad("JSON object required"))?;
+    for k in o.keys() {
+        if !matches!(
+            k.as_str(),
+            "model"
+                | "messages"
+                | "stream"
+                | "max_tokens"
+                | "max_completion_tokens"
+                | "temperature"
+                | "top_p"
+                | "stop"
+                | "tools"
+                | "tool_choice"
+                | "parallel_tool_calls"
+                | "response_format"
+                | "seed"
+                | "frequency_penalty"
+                | "presence_penalty"
+        ) {
+            return Err(Error::bad("Unsupported parameter"));
+        }
+    }
+    let model = v["model"]
+        .as_str()
+        .ok_or_else(|| Error::bad("model required"))?;
+    let msgs = v["messages"]
+        .as_array()
+        .filter(|a| !a.is_empty() && a.len() <= 256)
+        .ok_or_else(|| Error::bad("messages must be a non-empty array"))?;
+    for m in msgs {
+        let role = m["role"].as_str().unwrap_or("");
+        if !matches!(role, "user" | "assistant" | "system" | "developer" | "tool") {
+            return Err(Error::bad("Unsupported role"));
+        }
+        if !m["content"].is_string()
+            && !(role == "assistant" && m["content"].is_null() && m["tool_calls"].is_array())
+        {
+            return Err(Error::bad(
+                "Text messages only; tool calls may be structured",
+            ));
+        }
+        if m.as_object().is_some_and(|m| {
+            m.keys().any(|k| {
+                !matches!(
+                    k.as_str(),
+                    "role" | "content" | "name" | "tool_calls" | "tool_call_id"
+                )
+            })
+        }) {
+            return Err(Error::bad("Unsupported message field"));
+        }
+    }
+    if o.contains_key("max_tokens") && o.contains_key("max_completion_tokens") {
+        return Err(Error::bad("Specify one output budget"));
+    }
+    let max = match o
+        .get("max_tokens")
+        .or_else(|| o.get("max_completion_tokens"))
+    {
+        Some(v) => v
+            .as_i64()
+            .ok_or_else(|| Error::bad("Invalid output budget"))?,
+        None => 2048,
+    };
+    let stream = match o.get("stream") {
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| Error::bad("Invalid stream flag"))?,
+        None => false,
+    };
+    Ok((model, max, stream))
 }
-pub async fn delete_chat(AxState(s):AxState<State>,h:HeaderMap,Path(id):Path<String>)->Result<Json<Value>>{
-    let u=auth::require_session(&s,&h).await?;
-    let n=sqlx::query("DELETE FROM chats WHERE id=? AND user_id=?").bind(id).bind(u.id).execute(&s.db).await?.rows_affected();
-    if n!=1{return Err(AppError::not_found())}
-    Ok(Json(json!({"deleted":true})))
+fn prompt_size(v: &Value) -> usize {
+    v.get("messages").map(|m| m.to_string().len()).unwrap_or(0)
+        + v.get("tools").map(|m| m.to_string().len()).unwrap_or(0)
 }
-fn validate_messages(messages:&[Value])->Result<()> {
-    if messages.is_empty()||messages.len()>128{return Err(AppError::bad())}
-    for m in messages {
-        let role=m.get("role").and_then(Value::as_str).ok_or_else(AppError::bad)?;
-        if !matches!(role,"system"|"developer"|"user"|"assistant"|"tool"){return Err(AppError::bad())}
-        // The text-chat path intentionally rejects image/audio multipart content.
-        let content=m.get("content");
-        if content.is_some_and(|v|!v.is_null()&&!v.is_string()){return Err(AppError::bad())}
-        if content.is_none()&&m.get("tool_calls").is_none(){return Err(AppError::bad())}
+fn live_block(s: &App) -> Result<()> {
+    if !s.cfg.mock && s.provider.is_none() {
+        return Err(Error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "verification_required",
+            "Live inference requires the signed provider policy and verified proxy",
+        ));
     }
     Ok(())
 }
-fn upstream_body(i:&Completion,provider_model:&str,limit:i64)->Result<Value>{
-    validate_messages(&i.messages)?;
-    if !i.temperature.is_none_or(|x|x.is_finite()&& (0.0..=2.0).contains(&x)) || !i.top_p.is_none_or(|x|x.is_finite()&&(0.0..=1.0).contains(&x)){return Err(AppError::bad())}
-    let mut obj=json!({"model":provider_model,"messages":i.messages,"stream":i.stream.unwrap_or(false)});
-    if i.max_completion_tokens.is_some() && i.max_tokens.is_none(){obj["max_completion_tokens"]=json!(limit)}else{obj["max_tokens"]=json!(limit)}
-    if i.stream.unwrap_or(false) {obj["stream_options"]=json!({"include_usage":true});}
-    if let Some(v)=i.temperature{obj["temperature"]=json!(v)}
-    if let Some(v)=i.top_p{obj["top_p"]=json!(v)}
-    if let Some(v)=&i.tools{obj["tools"]=v.clone()}
-    if let Some(v)=&i.tool_choice{obj["tool_choice"]=v.clone()}
-    if let Some(v)=&i.response_format{obj["response_format"]=v.clone()}
-    Ok(obj)
+pub async fn developer(
+    State(s): State<App>,
+    h: HeaderMap,
+    Json(v): Json<Value>,
+) -> Result<Response> {
+    let a = auth::api(&s, &h).await?;
+    run_api(s, a, h, v).await
 }
-pub async fn send_chat(AxState(s):AxState<State>,h:HeaderMap,Path(chat_id):Path<String>,Json(i):Json<ChatSend>)->Result<Response>{
-    let u=auth::require_session(&s,&h).await?;
-    let found:Option<i64>=sqlx::query_scalar("SELECT 1 FROM chats WHERE id=? AND user_id=?")
-        .bind(&chat_id).bind(&u.id).fetch_optional(&s.db).await?;
-    if found.is_none(){return Err(AppError::not_found())}
-    if i.content.trim().is_empty()||i.content.len()>32_000{return Err(AppError::bad())}
-    let rows=sqlx::query_as::<_,(String,String)>("SELECT role,content FROM (SELECT rowid,role,content FROM messages WHERE chat_id=? AND status='complete' ORDER BY rowid DESC LIMIT 50) ORDER BY rowid")
-        .bind(&chat_id).fetch_all(&s.db).await?;
-    let mut messages:Vec<Value>=rows.into_iter().map(|(role,content)|json!({"role":role,"content":content})).collect();
-    messages.push(json!({"role":"user","content":i.content}));
-    let p=Completion{model:i.model,messages,stream:Some(true),max_tokens:i.max_tokens,max_completion_tokens:None,temperature:None,top_p:None,tools:None,tool_choice:None,response_format:None};
-    // Only after the credit reservation succeeds do we store the user's new prompt.
-    execute(s,&u.id,None,Some(chat_id),p,None).await
+pub async fn playground(
+    State(s): State<App>,
+    h: HeaderMap,
+    Json(v): Json<Value>,
+) -> Result<Response> {
+    let a = auth::web(&s, &h).await?;
+    run_api(s, a, h, v).await
 }
-pub async fn complete_api(AxState(s):AxState<State>,h:HeaderMap,Json(i):Json<Completion>)->Result<Response>{
-    let p=auth::require_api_key(&s,&h).await?;
-    let idem=h.get("idempotency-key").and_then(|v|v.to_str().ok());
-    execute(s,&p.user.id,Some(p.key_id),None,i,idem.map(ToString::to_string)).await
+async fn run_api(s: App, a: auth::Identity, h: HeaderMap, mut v: Value) -> Result<Response> {
+    live_block(&s)?;
+    let (alias, max, stream) = validate(&v)?;
+    let m = models::selected(&s, alias).await?;
+    crate::provider::ready(&s, &m).await?;
+    if prompt_size(&v) > m.input_ceiling as usize {
+        return Err(Error::bad(
+            "Context exceeds conservative development byte limit",
+        ));
+    }
+    v.as_object_mut().unwrap().remove("max_completion_tokens");
+    let (r, _) = billing::reserve(&s, &a, m, max, idem(&h)?, None).await?;
+    start(s, r, v, stream).await
 }
-async fn execute(s:State,user_id:&str,key_id:Option<String>,chat_id:Option<String>,i:Completion,idem:Option<String>)->Result<Response>{
-    if !s.cfg.inference_enabled {return Err(AppError::new(StatusCode::SERVICE_UNAVAILABLE,"inference_disabled","Inference is disabled until deployment security is verified"))}
-    if s.cfg.provider_base.is_empty() {return Err(AppError::unavailable())}
-    let model=models::get_model(&s.db,&i.model).await?;
-    let price=models::latest_price(&s.db,&model.id).await?;
-    let max_tokens=i.max_tokens.or(i.max_completion_tokens).unwrap_or(1024.min(model.max_output_tokens));
-    if max_tokens<=0 || max_tokens>model.max_output_tokens{return Err(AppError::bad())}
-    // Safe maximum billing requires a verified provider token-cap contract.
-    // Reserve full configured input cap because exact tokenization is unknown.
-    let payload=upstream_body(&i,&model.provider_id,max_tokens)?;
-    let raw=serde_json::to_vec(&payload).map_err(|_|AppError::bad())?;
-    if raw.len()>512_000{return Err(AppError::bad())}
-    let reservation=billing::reserve(&s.db,user_id,key_id.as_deref(),chat_id.as_deref(),model,price,max_tokens,idem.as_deref()).await?;
-    if let Some(chat_id)=&chat_id {
-        let content=i.messages.last().and_then(|m|m.get("content")).and_then(Value::as_str).unwrap_or("");
-        if let Err(e)=sqlx::query("INSERT INTO messages(id,chat_id,role,content,status,created_at) VALUES(?,?,'user',?,'complete',?)")
-            .bind(core::id()).bind(chat_id).bind(content).bind(core::now()).execute(&s.db).await {
-            tracing::error!(error=%e,"failed to save chat prompt");
-            billing::release_undispatched(&s.db,&reservation.id).await?;
-            return Err(AppError::internal());
+pub async fn chat_send(
+    State(s): State<App>,
+    h: HeaderMap,
+    Path(c): Path<String>,
+    Json(b): Json<ChatSend>,
+) -> Result<Response> {
+    let a = auth::web(&s, &h).await?;
+    live_block(&s)?;
+    if b.content.trim().is_empty() || b.content.len() > 65536 {
+        return Err(Error::bad("Invalid message"));
+    }
+    let m = models::selected(&s, &b.model).await?;
+    crate::provider::ready(&s, &m).await?;
+    let max = b.max_tokens.unwrap_or(2048).min(m.output_ceiling);
+    let (r, context) = billing::reserve(&s, &a, m, max, idem(&h)?, Some((&c, &b.content))).await?;
+    let v = json!({"messages":context});
+    if prompt_size(&v) > r.model.input_ceiling as usize {
+        billing::release(&s.db, &r.id).await?;
+        return Err(Error::bad(
+            "Conversation exceeds conservative development byte limit",
+        ));
+    }
+    start(s, r, v, true).await
+}
+fn error_payload() -> Value {
+    json!({"error":{"code":"incomplete_inference","message":"Inference incomplete; check usage for settlement status","type":"incomplete_inference"}})
+}
+async fn start(s: App, r: Reservation, v: Value, stream: bool) -> Result<Response> {
+    if !s.cfg.mock {
+        return start_live(s, r, v, stream).await;
+    }
+    if stream {
+        let (tx, rx) = mpsc::channel::<std::result::Result<Event, Infallible>>(32);
+        tokio::spawn(async move {
+            let result = execute_stream(&s, &r, v, &tx).await;
+            if result.is_err() {
+                let _ = billing::uncertain(&s.db, &r.id, None).await;
+                let _ = billing::release(&s.db, &r.id).await;
+                let _ = tx
+                    .send(Ok(Event::default().data(error_payload().to_string())))
+                    .await;
+            }
+        });
+        Ok(Sse::new(ReceiverStream::new(rx)).into_response())
+    } else {
+        let task = tokio::spawn(async move {
+            let result = execute_json(&s, &r, v).await;
+            if result.is_err() {
+                let _ = billing::uncertain(&s.db, &r.id, None).await;
+                let _ = billing::release(&s.db, &r.id).await;
+            }
+            result
+        });
+        let v = task.await.map_err(|_| Error::internal())??;
+        Ok(Json(v).into_response())
+    }
+}
+fn usage(v: &Value) -> Option<(i64, i64)> {
+    let i = v["usage"]["prompt_tokens"].as_i64()?;
+    let o = v["usage"]["completion_tokens"].as_i64()?;
+    if i < 0
+        || o < 0
+        || i.checked_add(o).is_none()
+        || v["usage"]["total_tokens"]
+            .as_i64()
+            .is_some_and(|t| Some(t) != i.checked_add(o))
+    {
+        return None;
+    }
+    Some((i, o))
+}
+fn chunk(r: &Reservation, delta: Value, finish: Value) -> Value {
+    json!({"id":format!("chatcmpl-{}",r.id),"object":"chat.completion.chunk","created":crate::now(),"model":r.model.alias,"choices":[{"index":0,"delta":delta,"finish_reason":finish}]})
+}
+fn mock_text(v: &Value) -> String {
+    if v["tools"].as_array().is_some_and(|x| !x.is_empty()) {
+        "Mock mode: tool definitions received; no tools executed.".into()
+    } else {
+        "This is a simulated 3apes response. No prompt was sent to an external model.".into()
+    }
+}
+fn mock_usage(r: &Reservation, v: &Value, text: &str) -> (i64, i64) {
+    (
+        (prompt_size(v) as i64).min(r.model.input_ceiling),
+        (text.split_whitespace().count() as i64).min(r.output),
+    )
+}
+fn mock_output(r: &Reservation, v: &Value) -> String {
+    mock_text(v)
+        .split_whitespace()
+        .take(r.output as usize)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+async fn execute_json(s: &App, r: &Reservation, v: Value) -> Result<Value> {
+    billing::dispatch(&s.db, &r.id).await?;
+    if !s.cfg.mock {
+        return Err(Error::internal());
+    }
+    let text = mock_output(r, &v);
+    let (i, o) = mock_usage(r, &v, &text);
+    billing::settle(&s.db, &r.id, i, o, None, true, None, "mock simulated usage").await?;
+    Ok(
+        json!({"id":format!("chatcmpl-{}",r.id),"object":"chat.completion","created":crate::now(),"model":r.model.alias,"choices":[{"index":0,"message":{"role":"assistant","content":text},"finish_reason":"stop"}],"usage":{"prompt_tokens":i,"completion_tokens":o,"total_tokens":i+o}}),
+    )
+}
+async fn emit(tx: &mpsc::Sender<std::result::Result<Event, Infallible>>, v: Value) -> Result<()> {
+    tx.send(Ok(Event::default().data(v.to_string())))
+        .await
+        .map_err(|_| Error::conflict("Client disconnected"))
+}
+async fn execute_stream(
+    s: &App,
+    r: &Reservation,
+    v: Value,
+    tx: &mpsc::Sender<std::result::Result<Event, Infallible>>,
+) -> Result<()> {
+    billing::dispatch(&s.db, &r.id).await?;
+    if !s.cfg.mock {
+        return Err(Error::internal());
+    }
+    let text = mock_output(r, &v);
+    let (i, o) = mock_usage(r, &v, &text);
+    emit(tx, chunk(r, json!({"role":"assistant"}), Value::Null)).await?;
+    let mut partial = String::new();
+    for word in text.split_inclusive(' ') {
+        partial.push_str(word);
+        billing::partial(&s.db, r, &partial).await?;
+        emit(tx, chunk(r, json!({"content":word}), Value::Null)).await?;
+        tokio::time::sleep(std::time::Duration::from_millis(18)).await;
+    }
+    billing::settle(&s.db, &r.id, i, o, None, true, None, "mock simulated usage").await?;
+    emit(tx, chunk(r, json!({}), json!("stop"))).await?;
+    emit(tx,json!({"id":format!("chatcmpl-{}",r.id),"object":"chat.completion.chunk","created":crate::now(),"model":r.model.alias,"choices":[],"usage":{"prompt_tokens":i,"completion_tokens":o,"total_tokens":i+o}})).await?;
+    let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
+    Ok(())
+}
+// Incremental SSE decoder: bounded event buffer, CRLF and multi-line data support.
+#[derive(Default)]
+pub struct Decoder {
+    buf: Vec<u8>,
+    data: Vec<String>,
+}
+impl Decoder {
+    pub fn push(&mut self, bytes: &[u8]) -> Result<Vec<String>> {
+        self.buf.extend_from_slice(bytes);
+        if self.buf.len() > 2 * 1024 * 1024 {
+            return Err(Error::bad("Provider SSE buffer exceeded"));
         }
-    }
-    // Persist possible dispatch BEFORE network I/O; never treat send() errors as unbilled.
-    billing::mark_dispatched(&s.db,&reservation.id).await?;
-    let url=format!("{}/chat/completions",s.cfg.provider_base.trim_end_matches('/'));
-    let mut req=s.http.post(url).header("content-type","application/json").body(raw);
-    if !s.cfg.provider_key.is_empty(){req=req.bearer_auth(&s.cfg.provider_key)}
-    let upstream=match req.send().await {
-        Ok(x)=>x,
-        Err(e)=>{billing::reconcile(&s.db,&reservation.id).await?;return Err(e.into())}
-    };
-    if !upstream.status().is_success(){
-        tracing::warn!(status=%upstream.status(),"provider rejected inference");
-        billing::reconcile(&s.db,&reservation.id).await?;
-        return Err(AppError::new(StatusCode::BAD_GATEWAY,"upstream_error","Provider rejected the request"));
-    }
-    if !i.stream.unwrap_or(false) {
-        let value:Value=match upstream.json().await {
-            Ok(v)=>v,Err(e)=>{billing::reconcile(&s.db,&reservation.id).await?;return Err(e.into())}
-        };
-        let tokens=usage(&value);
-        let Some((input,output))=tokens else {billing::reconcile(&s.db,&reservation.id).await?;return Err(AppError::new(StatusCode::BAD_GATEWAY,"usage_missing","Provider usage unavailable; reserved funds require reconciliation"))};
-        let reason=value.pointer("/choices/0/finish_reason").and_then(Value::as_str).unwrap_or("unknown");
-        if billing::settle(&s.db,&reservation.id,input,output,reason).await.is_err(){
-            billing::reconcile(&s.db,&reservation.id).await?;
-            return Err(AppError::new(StatusCode::BAD_GATEWAY,"settlement_failed","Inference needs billing reconciliation"));
-        }
-        return Ok(Json(value).into_response());
-    }
-    let (tx,rx)=mpsc::channel::<String>(32);
-    let is_chat=chat_id.is_some();
-    tokio::spawn(async move {stream_worker(s,upstream,reservation.id,chat_id,is_chat,tx).await;});
-    let stream=ReceiverStream::new(rx).map(|chunk|Ok::<Bytes,Infallible>(Bytes::from(chunk)));
-    let mut response=Response::new(Body::from_stream(stream));
-    response.headers_mut().insert(header::CONTENT_TYPE,HeaderValue::from_static("text/event-stream"));
-    response.headers_mut().insert(header::CACHE_CONTROL,HeaderValue::from_static("no-cache"));
-    response.headers_mut().insert("x-accel-buffering",HeaderValue::from_static("no"));
-    Ok(response)
-}
-fn usage(v:&Value)->Option<(i64,i64)>{
-    let u=v.get("usage")?;
-    let input=u.get("prompt_tokens").or_else(||u.get("input_tokens"))?.as_i64()?;
-    let output=u.get("completion_tokens").or_else(||u.get("output_tokens"))?.as_i64()?;
-    if input<0||output<0{return None}Some((input,output))
-}
-async fn stream_worker(s:State,upstream:reqwest::Response,request_id:String,chat_id:Option<String>,chat:bool,tx:mpsc::Sender<String>){
-    let mut bytes=upstream.bytes_stream();
-    let mut pending=Vec::<u8>::new();
-    let mut text=String::new();
-    let mut reported=None::<(i64,i64)>;
-    let mut finish=String::from("unknown");
-    let mut done=false;
-    let mut interrupted=false;
-    'read:loop {
-        // Explicit disconnection policy: cancel the upstream fetch best-effort.
-        let item=tokio::select! {
-            _ = tx.closed() => {interrupted=true;break 'read;},
-            n = bytes.next() => n,
-        };
-        let piece=match item {Some(Ok(b))=>b,Some(Err(_))|None=>{interrupted=true;break 'read;}};
-        pending.extend_from_slice(&piece);
-        if pending.len()>1_000_000 {interrupted=true;break 'read;}
-        while let Some(pos)=pending.iter().position(|c|*c==b'\n') {
-            let line=pending.drain(..=pos).collect::<Vec<u8>>();
-            let line=match std::str::from_utf8(&line){Ok(v)=>v.trim(),Err(_)=>{interrupted=true;break 'read;}};
-            let Some(data)=line.strip_prefix("data:") else {continue};
-            let data=data.trim();
-            if data=="[DONE]" {done=true;break 'read;}
-            let v:Value=match serde_json::from_str(data){Ok(v)=>v,Err(_)=>{interrupted=true;break 'read;}};
-            if let Some(u)=usage(&v){reported=Some(u)}
-            if let Some(reason)=v.pointer("/choices/0/finish_reason").and_then(Value::as_str){finish=reason.to_owned()}
-            if chat {
-                if let Some(delta)=v.pointer("/choices/0/delta/content").and_then(Value::as_str){
-                    if text.len().saturating_add(delta.len())>1_000_000 {interrupted=true;break 'read;}
-                    text.push_str(delta);
-                    let payload=format!("event: token\ndata: {}\n\n",json!({"text":delta}));
-                    if tx.send(payload).await.is_err(){interrupted=true;break 'read;}
+        let mut events = Vec::new();
+        while let Some(n) = self.buf.iter().position(|b| *b == b'\n') {
+            let line = self.buf.drain(..=n).collect::<Vec<_>>();
+            let line = std::str::from_utf8(&line)
+                .map_err(|_| Error::bad("Invalid SSE UTF-8"))?
+                .trim_end_matches(['\r', '\n']);
+            if line.is_empty() {
+                if !self.data.is_empty() {
+                    events.push(self.data.join("\n"));
+                    self.data.clear();
                 }
-            } else {
-                // Preserve provider tool-call fragments and other OpenAI-compatible chunks.
-                if tx.send(format!("data: {data}\n\n")).await.is_err(){interrupted=true;break 'read;}
+            } else if let Some(d) = line.strip_prefix("data:") {
+                self.data.push(d.strip_prefix(' ').unwrap_or(d).to_owned());
+                if self.data.iter().map(String::len).sum::<usize>() > 2 * 1024 * 1024 {
+                    return Err(Error::bad("SSE event exceeded"));
+                }
             }
         }
-    }
-    let successful=done&&!interrupted&&reported.is_some();
-    let charge_ok=if let (true,Some((input,output)))=(successful,reported) {
-        billing::settle(&s.db,&request_id,input,output,&finish).await.is_ok()
-    }else{false};
-    if !charge_ok {
-        if let Err(e)=billing::reconcile(&s.db,&request_id).await {tracing::error!(error=%e,"unable to mark request for reconciliation")}
-    }
-    if let Some(chat_id)=chat_id {
-        let status=if charge_ok{"complete"}else{"partial"};
-        if let Err(e)=sqlx::query("INSERT INTO messages(id,chat_id,role,content,model_id,status,created_at) SELECT ?,?,'assistant',?,model_id,?,? FROM inference_requests WHERE id=?")
-            .bind(core::id()).bind(chat_id).bind(&text).bind(status).bind(core::now()).bind(&request_id).execute(&s.db).await {
-            tracing::error!(error=%e,"assistant persistence failed")
-        }
-    }
-    if charge_ok {
-        let message=if chat {format!("event: done\ndata: {}\n\n",json!({"request_id":request_id}))} else {"data: [DONE]\n\n".into()};
-        let _=tx.send(message).await;
-    }else{
-        let message=if chat {format!("event: error\ndata: {}\n\n",json!({"error":"Interrupted or unmetered; reservation awaiting reconciliation","request_id":request_id}))}else{
-            format!("event: error\ndata: {}\n\n",json!({"error":{"code":"usage_unavailable","message":"Reservation awaiting reconciliation"},"request_id":request_id}))
-        };
-        let _=tx.send(message).await;
+        Ok(events)
     }
 }
-#[cfg(test)]mod tests {
+#[cfg(test)]
+mod tests {
     use super::*;
-    #[test]fn token_usage(){assert_eq!(usage(&json!({"usage":{"prompt_tokens":3,"completion_tokens":5}})),Some((3,5)));assert_eq!(usage(&json!({"usage":null})),None);}
-    #[test]fn messages_validation(){assert!(validate_messages(&[json!({"role":"user","content":"hi"})]).is_ok());assert!(validate_messages(&[json!({"role":"user","content":["image"]})]).is_err());}
+    #[test]
+    fn split_sse() {
+        let mut d = Decoder::default();
+        assert!(d.push(b"data: {\"a\":").unwrap().is_empty());
+        assert_eq!(
+            d.push(b"1}\r\n\r\ndata: [DONE]\n\n").unwrap(),
+            vec!["{\"a\":1}", "[DONE]"]
+        );
+    }
+    #[test]
+    fn rejects_provider_override() {
+        assert!(validate(
+            &json!({"model":"m","messages":[{"role":"user","content":"x"}],"provider":{}})
+        )
+        .is_err());
+    }
+}
+
+fn provider_error() -> Error {
+    Error(
+        StatusCode::BAD_GATEWAY,
+        "provider_response_invalid",
+        "Provider response incomplete or unverified; check execution usage",
+    )
+}
+fn provider_http_error(up: &reqwest::Response, r: &Reservation) -> Response {
+    let st = up.status();
+    let status = if st.is_client_error() || st.is_server_error() {
+        st
+    } else {
+        StatusCode::BAD_GATEWAY
+    };
+    let mut res=(status,Json(json!({"error":{"code":"provider_error","type":"provider_error","message":"Provider rejected or failed the request; check usage for settlement status"},"execution_id":r.id}))).into_response();
+    if let Some(h) = up.headers().get(axum::http::header::RETRY_AFTER) {
+        res.headers_mut()
+            .insert(axum::http::header::RETRY_AFTER, h.clone());
+    }
+    res
+}
+async fn fail_execution(s: &App, r: &Reservation) {
+    let _ = billing::uncertain(&s.db, &r.id, None).await;
+    let _ = billing::release(&s.db, &r.id).await;
+}
+async fn start_live(s: App, r: Reservation, v: Value, stream: bool) -> Result<Response> {
+    let (mut response_tx, response_rx) = oneshot::channel::<Response>();
+    tokio::spawn(async move {
+        let p = match s.provider.as_ref() {
+            Some(p) => p.clone(),
+            None => {
+                fail_execution(&s, &r).await;
+                let _ = response_tx.send(provider_error().into_response());
+                return;
+            }
+        };
+        if let Err(e) = crate::provider::ready(&s, &r.model).await {
+            fail_execution(&s, &r).await;
+            let _ = response_tx.send(e.into_response());
+            return;
+        }
+        if response_tx.is_closed() {
+            let _ = billing::release(&s.db, &r.id).await;
+            return;
+        }
+        if let Err(e) = billing::dispatch(&s.db, &r.id).await {
+            fail_execution(&s, &r).await;
+            let _ = response_tx.send(e.into_response());
+            return;
+        }
+        let upstream = tokio::select! {r=p.send(request_body(v,&r,stream))=>r,_=response_tx.closed()=>{fail_execution(&s,&r).await;return}};
+        let (upstream, credential) = match upstream {
+            Ok(up) => up,
+            Err(e) => {
+                fail_execution(&s, &r).await;
+                let _ = response_tx.send(e.into_response());
+                return;
+            }
+        };
+        if !upstream.status().is_success() {
+            let res = provider_http_error(&upstream, &r);
+            fail_execution(&s, &r).await;
+            let _ = response_tx.send(res);
+            return;
+        }
+        let receipt = match upstream
+            .headers()
+            .get("x-receipt-id")
+            .and_then(|v| v.to_str().ok())
+            .filter(|v| crate::provider::receipt_id(v))
+        {
+            Some(v) => v.to_owned(),
+            None => {
+                fail_execution(&s, &r).await;
+                let _ = response_tx.send(provider_error().into_response());
+                return;
+            }
+        };
+        if let Err(e) = billing::note_receipt(&s.db, &r.id, &receipt).await {
+            fail_execution(&s, &r).await;
+            let _ = response_tx.send(e.into_response());
+            return;
+        }
+        if stream {
+            let (tx, rx) = mpsc::channel::<std::result::Result<Event, Infallible>>(32);
+            let res = Sse::new(ReceiverStream::new(rx)).into_response();
+            if response_tx.send(res).is_err() {
+                fail_execution(&s, &r).await;
+                return;
+            }
+            if live_stream(&s, &r, upstream, &receipt, credential.as_str(), &tx)
+                .await
+                .is_err()
+            {
+                fail_execution(&s, &r).await;
+                let _ = tx
+                    .send(Ok(Event::default().data(error_payload().to_string())))
+                    .await;
+            }
+        } else {
+            let result = tokio::select! {r=live_json(&s,&r,upstream,&receipt,credential.as_str())=>r,_=response_tx.closed()=>{fail_execution(&s,&r).await;return}};
+            match result {
+                Ok(v) => {
+                    let _ = response_tx.send(Json(v).into_response());
+                }
+                Err(e) => {
+                    fail_execution(&s, &r).await;
+                    let _ = response_tx.send(e.into_response());
+                }
+            }
+        }
+    });
+    response_rx.await.map_err(|_| Error::internal())
+}
+fn sanitize(mut v: Value, r: &Reservation, stream: bool) -> Result<Value> {
+    let obj = v.as_object_mut().ok_or_else(provider_error)?;
+    if obj.contains_key("error") {
+        return Err(provider_error());
+    }
+    let choices = obj
+        .get("choices")
+        .and_then(Value::as_array)
+        .ok_or_else(provider_error)?;
+    if choices.len() > 1 || choices.iter().any(|c| c["index"].as_i64() != Some(0)) {
+        return Err(provider_error());
+    }
+    let allowed = [
+        "id",
+        "object",
+        "created",
+        "model",
+        "choices",
+        "usage",
+        "system_fingerprint",
+    ];
+    obj.retain(|k, _| allowed.contains(&k.as_str()));
+    obj.insert("id".into(), json!(format!("chatcmpl-{}", r.id)));
+    obj.insert("model".into(), json!(r.model.alias));
+    obj.insert(
+        "object".into(),
+        json!(if stream {
+            "chat.completion.chunk"
+        } else {
+            "chat.completion"
+        }),
+    );
+    obj.entry("created".to_string())
+        .or_insert(json!(crate::now()));
+    Ok(v)
+}
+async fn settle_verified(
+    s: &App,
+    r: &Reservation,
+    receipt: &str,
+    credential: &str,
+    (i, o): (i64, i64),
+) -> Result<()> {
+    if i > r.model.input_ceiling || o > r.output {
+        billing::metering_incident(&s.db, r, i, o).await?;
+        return Err(Error::conflict(
+            "Provider exceeded approved billing ceiling; model suspended",
+        ));
+    }
+    let p = s.provider.as_ref().ok_or_else(provider_error)?;
+    let mut valid = false;
+    for _ in 0..3 {
+        if p.receipt(receipt, credential).await.is_ok() {
+            valid = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    if !valid {
+        return Err(provider_error());
+    }
+    billing::settle(
+        &s.db,
+        &r.id,
+        i,
+        o,
+        Some(receipt),
+        true,
+        None,
+        "verified provider receipt and reported token usage",
+    )
+    .await
+}
+async fn live_json(
+    s: &App,
+    r: &Reservation,
+    up: reqwest::Response,
+    receipt: &str,
+    credential: &str,
+) -> Result<Value> {
+    let mut bytes = Vec::new();
+    let mut stream = up.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| provider_error())?;
+        if bytes.len().saturating_add(chunk.len()) > 32 * 1024 * 1024 {
+            return Err(provider_error());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let raw: Value = serde_json::from_slice(&bytes).map_err(|_| provider_error())?;
+    let counts = usage(&raw).ok_or_else(provider_error)?;
+    let v = sanitize(raw, r, false)?;
+    let choice = v["choices"]
+        .as_array()
+        .and_then(|a| a.first())
+        .ok_or_else(provider_error)?;
+    if !choice["finish_reason"].is_string() || !choice["message"].is_object() {
+        return Err(provider_error());
+    }
+    settle_verified(s, r, receipt, credential, counts).await?;
+    Ok(v)
+}
+async fn live_stream(
+    s: &App,
+    r: &Reservation,
+    up: reqwest::Response,
+    receipt: &str,
+    credential: &str,
+    tx: &mpsc::Sender<std::result::Result<Event, Infallible>>,
+) -> Result<()> {
+    if !up
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("text/event-stream"))
+    {
+        return Err(provider_error());
+    }
+    let mut decoder = Decoder::default();
+    let mut bytes = up.bytes_stream();
+    let mut counts: Option<(i64, i64)> = None;
+    let mut done = false;
+    let mut finished = false;
+    let mut partial = String::new();
+    loop {
+        let next = tokio::select! {n=bytes.next()=>n,_=tx.closed()=>return Err(Error::conflict("Client disconnected"))};
+        let Some(chunk) = next else { break };
+        let chunk = chunk.map_err(|_| provider_error())?;
+        for frame in decoder.push(&chunk)? {
+            if done {
+                return Err(provider_error());
+            }
+            if frame == "[DONE]" {
+                done = true;
+                continue;
+            }
+            let v: Value = serde_json::from_str(&frame).map_err(|_| provider_error())?;
+            if !v["usage"].is_null() {
+                let n = usage(&v).ok_or_else(provider_error)?;
+                if counts.is_some_and(|prev| prev != n) {
+                    return Err(provider_error());
+                }
+                counts = Some(n)
+            }
+            let v = sanitize(v, r, true)?;
+            if let Some(c) = v["choices"].as_array().and_then(|a| a.first()) {
+                if c["finish_reason"].is_string() {
+                    if finished {
+                        return Err(provider_error());
+                    }
+                    finished = true
+                }
+                if let Some(content) = c["delta"]["content"].as_str() {
+                    if r.chat.is_some() {
+                        if partial.len().saturating_add(content.len()) > 16 * 1024 * 1024 {
+                            return Err(provider_error());
+                        }
+                        partial.push_str(content);
+                        billing::partial(&s.db, r, &partial).await?;
+                    }
+                }
+            }
+            emit(tx, v).await?;
+        }
+    }
+    if !done || !finished || !decoder.buf.is_empty() || !decoder.data.is_empty() {
+        return Err(provider_error());
+    }
+    settle_verified(
+        s,
+        r,
+        receipt,
+        credential,
+        counts.ok_or_else(provider_error)?,
+    )
+    .await?;
+    let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
+    Ok(())
 }

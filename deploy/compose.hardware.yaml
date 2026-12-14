@@ -1,0 +1,30 @@
+# Acceptance only. Run inside a real dstack CVM after provisioning guest-only files.
+# The operator must review dstack socket permissions and the in-guest TLS ingress.
+services:
+  router:
+    image: ${ROUTER_IMAGE:?Supply an approved immutable digest}
+    environment:
+      APP_MODE: hardware-test
+      BIND_ADDRESS: 0.0.0.0:8080
+      PUBLIC_ORIGIN: https://3apes.ai
+      SQLITE_PATH: /data/3apes.db
+      SIGNUP_ENABLED: 'false'
+      LIVE_PROVIDER: 'false'
+      DEVELOPER_TLS_INSIDE_TDX: 'false'
+      BOOTSTRAP_ADMIN_EMAIL: ${BOOTSTRAP_ADMIN_EMAIL:?Supply test admin email}
+      BOOTSTRAP_ADMIN_PASSWORD_FILE: /run/secrets/bootstrap-password
+      PHALA_API_KEY_FILE: /run/secrets/phala-key
+      MIN_REVOCATION_EPOCH: ${MIN_REVOCATION_EPOCH:-0}
+    volumes:
+      - sqlite_data:/data
+      - /var/run/dstack.sock:/var/run/dstack.sock
+      - ${GUEST_RELEASE_DIR:?Guest public release directory}:/run/release:ro
+      - ${GUEST_SECRET_DIR:?Guest sealed secret directory}:/run/secrets:ro
+    expose: ['8080']
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+volumes:
+  sqlite_data:

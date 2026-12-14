@@ -1,22 +1,21 @@
-# Copy into Phala CVM Docker Compose editor. Never deploy with the placeholder image.
+# Candidate deployment only. This intentionally refuses production startup.
+# Do not remove the backend's release gate to get a green health check.
 services:
   router:
-    image: ghcr.io/OWNER/REPO@sha256:REPLACE_WITH_VERIFIED_IMAGE_DIGEST
-    restart: unless-stopped
-    user: "10001:10001"
-    ports:
-      - "8080:8080"
+    image: ${ROUTER_IMAGE:?Set approved immutable GHCR digest}
     environment:
-      BIND_ADDRESS: "0.0.0.0:8080"
-      SQLITE_PATH: "/data/3apes.db"
-      PUBLIC_ORIGIN: "https://3apes.ai"
-      SIGNUP_ENABLED: "false"
-      INFERENCE_ENABLED: "false"
-      PHALA_API_BASE_URL: "${PHALA_API_BASE_URL}"
-      PHALA_API_KEY: "${PHALA_API_KEY}"
-      RUST_LOG: "threeapes_router=info"
+      APP_MODE: production
+      PUBLIC_ORIGIN: https://3apes.ai
+      BIND_ADDRESS: 0.0.0.0:8080
+      SQLITE_PATH: /data/3apes.db
+      SIGNUP_ENABLED: 'false'
     volumes:
       - sqlite_data:/data
+      - /var/run/dstack.sock:/var/run/dstack.sock
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    ports: ['8080:8080']
 volumes:
   sqlite_data:
-    name: 3apes_next_sqlite_data

@@ -1,91 +1,78 @@
-# 3apes Next
+# 3apes V3 — PAP / all-model catalog / existing CVM
 
-> **Phase 1 verification checkpoint:** See [`docs/PHASE1_BUILD_BASELINE.md`](docs/PHASE1_BUILD_BASELINE.md), [`docs/ARCHITECTURE_QA.md`](docs/ARCHITECTURE_QA.md), and [`docs/IMPLEMENTATION_AUDIT.md`](docs/IMPLEMENTATION_AUDIT.md). This code is NOT attested or approved for confidential production use.
- — Confidential AI Router (implementation repository)
+**Not production-ready.** This extends the previously delivered V2 archive based on the November 26 Q&A. It is not a patch against the actual GitHub checkout. The archive contains integrated candidate code for browser attestation/HPKE/PoP, live PAP inference, shared prepaid billing and administration, plus local mock mode. Actual provider contracts and hardware validation remain blockers. The user validated the pre-refactor local baseline; this structural refactor requires fresh compilation and integration tests. See [status](docs/IMPLEMENTATION_STATUS.md), [65-checkpoint matrix](docs/QA_ACCEPTANCE.md), [security](docs/SECURITY.md), [billing](docs/BILLING.md) and [release checklist](docs/RELEASE_CHECKLIST.md).
 
-**Status: IMPLEMENTATION CANDIDATE, NOT A VERIFIED CONFIDENTIAL PRODUCTION RELEASE.**
+## V3 decisions and existing-CVM workflow
 
-This is a fresh Rust/Axum + SQLite + React/Vite monorepo for the **new** 3apes platform. It is NOT a drop-in rewrite of the previous Mac app or the October MVP. Review and merge intentionally before pushing over any existing branch. The project implements a meaningful amount of the agreed account, billing, model-registry and inference design, and provides executable interfaces for running it. **The Intel TDX/HPKE attestation pipeline and confidential-browser session are still unimplemented, so inference is disabled by default.** Do not collect production customer payment or sensitive private prompts on the assumption of verified TEE confidentiality.
+PAP is the only live inference and discovery transport. All entries from the confidential `tee=true&zdr=true` catalog are shown, with no fixed model whitelist in source. Only approved chat routes can execute; catalog discovery is not automatic paid activation. New metadata fingerprints, model-specific session pins, an insert-only bulk activation operation and additive migration 0003 implement this distinction. See [PAP and existing CVM](docs/PAP_AND_EXISTING_CVM.md) for exact operator instructions. No VM access or production deployment was performed.
 
-## Start here
+## Local mock: safe first run
 
-1. [`docs/IMPLEMENTATION_STATUS.md`](docs/IMPLEMENTATION_STATUS.md) — exact implementation matrix and launch blockers.
-2. [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — the agreed system topology and architecture boundaries.
-3. [`docs/SECURITY_AND_ATTESTATION.md`](docs/SECURITY_AND_ATTESTATION.md) — cryptographic design, real attestation verification requirements, fail-closed limitations.
-4. [`docs/BILLING.md`](docs/BILLING.md) — one USD wallet, price snapshots, strict prepaid billing, recovery, caveats.
-5. [`docs/API.md`](docs/API.md) — HTTP contract and examples.
-6. [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) — build, image publication, Cloudflare, Phala, manual rollout.
-7. [`docs/OPERATIONS.md`](docs/OPERATIONS.md) — monitoring, test/recovery plan, database retention and lost-volume risk.
-8. [`docs/DECISIONS.md`](docs/DECISIONS.md) — agreed architecture decision log.
-9. [`docs/RUST_GUIDE.md`](docs/RUST_GUIDE.md) — line-by-line commented Rust examples explaining what was implemented.
+Requirements: Rust stable, Node 22+, Python 3.11+, Git. No provider key needed. Use a fresh database. Terminal 1:
 
-## Repository layout
-
-```text
-backend/
-  src/{main,core,auth,models,billing,inference}.rs
-  migrations/0001_init.sql
-  Dockerfile
-frontend/
-  src/{App.tsx,api.ts,styles.css,main.tsx}
-deploy/{compose.yaml,compose.local.yaml,.env.example}
-.github/workflows/router-image.yml
-scripts/{smoke.py,check_repository.sh}
-tests/test_sqlite_invariants.py
-docs/*.md
-```
-
-## Local development
-
-Prerequisites: Rust stable, Node.js 22+, npm, SQLite runtime and optionally Docker.
-
-```bash
-# Terminal 1: initialize backend and first admin (development only)
+```sh
 cd backend
 cp .env.example .env
-# Edit .env. The backend does not automatically read the file.
-set -a; source .env; set +a
-# For first local boot, supply explicit admin credentials; remove after provisioning.
-export BOOTSTRAP_ADMIN_EMAIL=admin@example.com
-export BOOTSTRAP_ADMIN_PASSWORD='REPLACE_WITH_AT_LEAST_12_RANDOM_CHARACTERS'
-cargo test
+# Set a unique disposable bootstrap admin password in .env
 cargo run
 ```
 
-```bash
-# Terminal 2
+Terminal 2:
+
+```sh
 cd frontend
 cp .env.example .env.local
 npm install
-npm run build
 npm run dev
 ```
 
-Open `http://localhost:5173`. With `SIGNUP_ENABLED=false`, sign in as the bootstrapped admin. For local testing only, turn on signup temporarily to create demo accounts. The admin screen can grant credit, refresh the model catalog and configure model token caps and prices.
+Open http://localhost:5173. Log in as bootstrap admin, grant test credits in Admin, select mock chat, generate a disposable API key, and use Models/Chat/Playground/Usage. Local dev uses loopback only and has no confidential-channel claims. Do not expose it publicly. `docker compose -f deploy/compose.local.yaml up --build` is an alternative backend launch. For developer API tests use `/v1/models`, `/v1/chat/completions`, `/v1/usage` with Bearer API key; send `Idempotency-Key` for intentional retry deduplication. Website session credentials are not API keys.
 
-In the default environment, **inference requests are denied**. `INFERENCE_ENABLED=true` is an explicit local/development bypass; setting this does **not** implement quote validation, HPKE, zero retention, or any confidentiality guarantee. The public production release gate must stay closed until the missing security pieces are implemented and verified.
+## Run tests before pushing or deployment
 
-### Docker local demo
-
-```bash
-cp deploy/.env.example deploy/.env
-# Fill dev-only secrets, then:
-docker compose --env-file deploy/.env -f deploy/compose.local.yaml up --build -d
-curl http://localhost:8080/healthz
+```sh
+python3 scripts/test_schema.py
+python3 scripts/test_v2.py
+python3 scripts/test_v3.py
+python3 scripts/test_provider_policy.py
+python3 scripts/test_usage_attribution.py
+python3 -m pip install cryptography
+python3 scripts/test_protocol.py
+cargo test --locked --manifest-path backend/Cargo.toml
+python3 scripts/test_api.py
+(cd frontend && npm ci && npm run build)
 ```
 
-Do not run `docker compose down -v` on an environment whose SQLite data must persist. Volume persistence does not equal backup.
+The user validated the local V3 and usage-attribution baseline before this refactor. The refactor passed the standalone SQLite and Python/Node protocol tests; fresh Rust and full frontend compilation are required on the Mac. CI uses reviewed Cargo.lock and package-lock.json with locked builds. No automatic production deployment. Use separate branch, compare old source and migrations, never force push or overwrite existing production data. For example:
 
-## Scope boundaries
+```sh
+git switch -c 3apes-v3-candidate
+# Copy reviewed archive contents into the checkout. Inspect collisions and stale V1 files.
+git add .
+git diff --cached --stat
+git commit -m "Add 3apes V3 acceptance candidate"
+git push -u origin 3apes-v3-candidate
+```
 
-- **Implemented in source:** user credentials and isolated API keys, admin bootstrap, USD-nanodollar wallet, manual credit grants with idempotency, model discovery with stable aliases, versioned per-model pricing and markup/override rules, a chat handler, an OpenAI-style `/v1/chat/completions` route with text/tool-call passthrough and streaming, usage-derived settlement, startup reconciliation, basic React Chat/Models/API keys/Playground/Usage/Admin.
-- **Not implemented:** actual Intel DCAP quote verification, signed release-manifest policy and browser pinning, HPKE browser-to-enclave transport, cookie PoP resumption, confidential inference provider attestation checks, Phala sealed KMS integration and secret rotation, multimodal Developer API routes, production payment processing, backup/recovery service, operational alerting and complete hardware/integration testing. These are **launch blockers for the full agreed product**.
-- **Not claimed:** `https` alone does not attest a TDX workload; `INFERENCE_ENABLED=true` does not change this.
+## Hardware-test preparation (not a production launch)
 
-## Testing status
+1. Select and independently review the real PAP release, download its Linux amd64 binary and put it at `backend/vendor/pap` (not shipped). Verify release provenance and checksum out of band. Create an offline Ed25519 key on a trusted offline machine, derive public SPKI DER and hex. Never transfer private signer to repo, CI, frontend or CVM. Build using public pin and reviewed SHA:
 
-This artifact was generated without a Rust compiler or npm package access in the authoring runtime. Code and Docker builds **have not been compile-tested or run end-to-end here**. Python SQLite schema/invariant tests are included; use GitHub Actions and the repository check script to catch issues after upload. Do not interpret source presence as tested production readiness.
+```sh
+docker build -f backend/Dockerfile.hardware \
+  --build-arg THREEAPES_RELEASE_SIGNER_HEX="$SIGNER_PUBLIC_DER_HEX" \
+  --build-arg PAP_SHA256="$REVIEWED_PAP_SHA256" \
+  -t 3apes-hardware-candidate backend
+```
 
-## User data
+2. Deploy reviewed image to real Phala dstack CVM for measurement capture; establish exact workload/image identity independently. Sign release manifest with `scripts/manifest.py sign manifest.json offline.pem manifest.sig` on offline machine. Required JSON fields: `protocol` = `3apes-release-v1`, `image_digest` = `sha256:<64 lowercase hex>`, `mrtd`, `rtmr0` ... `rtmr3` = 96 lowercase hex each, `not_before` and `not_after` Unix seconds, `debug_allowed` = false, `tcb_status` = `UpToDate`, `revocation_epoch` integer. Do not sign fabricated or blindly copied measurements.
+3. Sign a separate revocation payload via `python3 scripts/sign_revocations.py payload.json offline.pem revocations.json`. Payload fields: `protocol` = `3apes-revocations-v1`, `epoch`, `not_before`, `not_after` (max 24h window), `revoked_image_digests` array. Publish matching signed envelope as guest `/run/release/revocations.json` and frontend `/.well-known/3apes-revocations.json`. Refresh before expiry, atomically publish, never roll epochs backward. No automated signer, offline key remains offline. Configure minimum epoch in both builds/operator policy.
+4. Use `deploy/compose.hardware.yaml` with approved digest, guest public release directory and guest secret directory. Actual attestation-gated release, sealed disk, dstack socket permissions and measured in-guest TLS ingress must be selected and tested. No public raw backend port is published. Use `frontend/.env.hardware.example` public signer pin, secure mode, actual HTTPS domain; deploy Vite `dist` to Cloudflare Pages only after full browser build/verification.
+5. Live test requires signed `provider-policy.json` and detached Ed25519 `provider-policy.sig` in guest release directory. Use the new `3apes-provider-policy-v2` schema documented in [PAP and existing CVM](docs/PAP_AND_EXISTING_CVM.md). V1 policies are rejected. Sign only after provider enforcement and evidence approval. Default LIVE_PROVIDER=false, DEVELOPER_TLS_INSIDE_TDX=false. Enable live only for isolated synthetic tests once real PAP/receipt/schema/policy verified, never real credit. Actual per-upstream verification remains incomplete.
+6. Follow the [release checklist](docs/RELEASE_CHECKLIST.md). The production compose and production binary mode are intentionally blocked. Do not disable the gate to make a deployment green.
 
-The website currently persists chat plaintext in SQLite and holds bearer tokens in browser sessionStorage. This is a development baseline, *not* the agreed confidential-browser design. The Developer API does not persist request prompt/response bodies in its application database, but this cannot prove the provider or infrastructure retain nothing. No billing data or user secrets should be committed to Git.
+## Source map
+
+See [five-layer code review map](docs/CODE_MAP.md) and [local regression and release handoff](docs/LOCAL_REGRESSION.md). Rust startup and routing are separated from domain code; usage reporting is separate from wallet mutation. React pages, reusable components and the workspace hook replace the monolithic App. Existing migrations 0001–0004 and crypto modules are unchanged.
+
+No new scope for automated routing, agents/MCP execution, online payments, mandatory MFA, non-chat endpoints, PostgreSQL or automatic external backups. No secrets or provider signing keys included.

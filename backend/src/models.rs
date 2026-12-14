@@ -1,130 +1,224 @@
-use crate::{auth,core::{self,AppError,Result,State}};
-use axum::{extract::{Path,State as AxState},http::HeaderMap,Json};
-use serde::{Deserialize,Serialize};
-use serde_json::{json,Value};
-use sha2::{Digest,Sha256};
-use sqlx::FromRow;
+//! Stable model aliases, published prices and admission checks.
+use crate::auth;
+use crate::{id, App, Error, Result};
+use axum::{
+    extract::State,
+    http::{HeaderMap, StatusCode},
+    Json,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use sqlx::Row;
 
-#[derive(Debug,Clone,Serialize,FromRow)]
+#[derive(Clone, Debug, sqlx::FromRow)]
 pub struct Model {
-    pub id:String, pub provider_id:String, pub display_name:String, pub capability:String,
-    pub available:i64,pub enabled:i64,pub max_input_tokens:i64,pub max_output_tokens:i64,
-    pub provider_caps_verified:i64,pub last_seen_at:i64,
+    pub alias: String,
+    pub provider_id: String,
+    pub name: String,
+    pub input_ceiling: i64,
+    pub output_ceiling: i64,
+    pub price_id: String,
+    pub customer_input: i64,
+    pub customer_output: i64,
+    pub provider_input: i64,
+    pub provider_output: i64,
 }
-#[derive(Debug,Clone,FromRow)]
-pub struct Price {
-    pub id:String,pub model_id:String,pub version:i64,
-    pub provider_input_rate:i64,pub provider_output_rate:i64,pub markup_bps:i64,
-    pub customer_input_rate:i64,pub customer_output_rate:i64,pub override_enabled:i64,
+pub async fn selected(s: &App, alias: &str) -> Result<Model> {
+    let m=sqlx::query_as::<_,Model>("SELECT m.alias,m.provider_id,m.name,m.input_ceiling,m.output_ceiling,p.id price_id,p.customer_input,p.customer_output,p.provider_input,p.provider_output FROM models m JOIN prices p ON m.price_revision=p.id WHERE m.alias=? AND m.enabled=1 AND m.capability='chat'").bind(alias).fetch_optional(&s.db).await?.ok_or_else(||Error::bad("Model unavailable or not approved"))?;
+    if s.cfg.mock && m.provider_id != "mock/chat" {
+        return Err(Error::bad("Only mock/chat is supported in mock mode"));
+    }
+    if !s.cfg.mock && m.provider_id == "mock/chat" {
+        return Err(Error::bad("Mock model unavailable in live mode"));
+    }
+    if !s.cfg.mock {
+        let p = s.provider.as_ref().ok_or_else(|| {
+            Error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "verification_required",
+                "Provider not approved",
+            )
+        })?;
+        p.model(&m)?;
+        crate::catalog::require(s, &m).await?;
+        let blocked:i64=sqlx::query_scalar("SELECT COUNT(*) FROM provider_incidents WHERE alias=? AND code='usage_over_ceiling' AND cleared_at IS NULL").bind(&m.alias).fetch_one(&s.db).await?;
+        if blocked > 0 {
+            return Err(Error::conflict("Model suspended for metering incident"));
+        }
+    }
+    Ok(m)
+}
+pub(crate) fn alias(provider: &str) -> String {
+    format!(
+        "3apes-{}",
+        hex::encode(Sha256::digest(provider.as_bytes()))[..20].to_string()
+    )
+}
+pub(crate) async fn discover(s: &App) -> Result<Vec<Value>> {
+    if s.cfg.mock {
+        return Ok(vec![
+            json!({"id":"mock/chat","name":"Mock chat","capability":"chat"}),
+        ]);
+    }
+    let p = s.provider.as_ref().ok_or_else(|| {
+        Error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "verification_required",
+            "PAP is required for live discovery",
+        )
+    })?;
+    p.discovery().await
+}
+pub async fn web_models(State(s): State<App>, h: HeaderMap) -> Result<Json<Value>> {
+    auth::web(&s, &h).await?;
+    Ok(Json(json!({"data":crate::catalog::public(&s).await?})))
+}
+pub async fn api_models(State(s): State<App>, h: HeaderMap) -> Result<Json<Value>> {
+    auth::api(&s, &h).await?;
+    let data = crate::catalog::public(&s)
+        .await?
+        .into_iter()
+        .filter(|x| x["enabled"] == true && x["capability"] == "chat")
+        .map(|mut x| {
+            x["object"] = json!("model");
+            x["owned_by"] = json!("3apes");
+            x["created"] = json!(0);
+            x
+        })
+        .collect::<Vec<_>>();
+    Ok(Json(json!({"object":"list","data":data})))
+}
+pub async fn admin_list(State(s): State<App>, h: HeaderMap) -> Result<Json<Value>> {
+    auth::admin(&s, &h).await?;
+    let rows=sqlx::query("SELECT m.*,p.provider_input,p.provider_output,p.customer_input,p.customer_output,p.markup_bps FROM models m LEFT JOIN prices p ON p.id=m.price_revision ORDER BY m.alias").fetch_all(&s.db).await?;
+    Ok(Json(json!(rows.iter().map(|r|json!({"alias":r.get::<String,_>("alias"),"provider_id":r.get::<String,_>("provider_id"),"name":r.get::<String,_>("name"),"capability":r.get::<String,_>("capability"),"enabled":r.get::<i64,_>("enabled")==1,"input_ceiling":r.get::<i64,_>("input_ceiling"),"output_ceiling":r.get::<i64,_>("output_ceiling"),"price_revision":r.get::<Option<String>,_>("price_revision"),"provider_input":r.get::<Option<i64>,_>("provider_input"),"provider_output":r.get::<Option<i64>,_>("provider_output"),"customer_input":r.get::<Option<i64>,_>("customer_input"),"customer_output":r.get::<Option<i64>,_>("customer_output"),"markup_bps":r.get::<Option<i64>,_>("markup_bps")})).collect::<Vec<_>>() )))
+}
+pub async fn discover_admin(State(s): State<App>, h: HeaderMap) -> Result<Json<Value>> {
+    auth::admin(&s, &h).await?;
+    Ok(Json(json!(discover(&s).await?)))
 }
 #[derive(Deserialize)]
-pub struct PriceInput {
-    pub provider_input_rate:i64,pub provider_output_rate:i64,pub markup_bps:i64,
-    pub customer_input_override:Option<i64>,pub customer_output_override:Option<i64>,
+pub struct Publish {
+    pub provider_id: String,
+    pub name: String,
+    pub capability: String,
+    pub enabled: bool,
+    pub input_ceiling: i64,
+    pub output_ceiling: i64,
+    pub provider_input: i64,
+    pub provider_output: i64,
+    pub markup_bps: i64,
+    pub customer_input: Option<i64>,
+    pub customer_output: Option<i64>,
 }
-#[derive(Deserialize)]
-pub struct ModelConfig {
-    pub display_name:String,pub capability:String,pub enabled:bool,
-    pub max_input_tokens:i64,pub max_output_tokens:i64,
-    pub provider_caps_verified:bool,
+pub(crate) fn marked(rate: i64, bps: i64) -> Result<i64> {
+    i64::try_from((i128::from(rate) * (10000 + i128::from(bps)) + 9999) / 10000)
+        .map_err(|_| Error::bad("Rate overflow"))
 }
-pub async fn get_model(db:&sqlx::SqlitePool,id:&str)->Result<Model>{
-    sqlx::query_as::<_,Model>("SELECT * FROM models WHERE id=? AND enabled=1 AND available=1 AND capability='chat' AND provider_caps_verified=1 AND max_input_tokens>0 AND max_output_tokens>0")
-        .bind(id).fetch_optional(db).await?.ok_or_else(AppError::not_found)
-}
-pub async fn latest_price(db:&sqlx::SqlitePool,model_id:&str)->Result<Price>{
-    sqlx::query_as::<_,Price>("SELECT id,model_id,version,provider_input_rate,provider_output_rate,markup_bps,customer_input_rate,customer_output_rate,override_enabled FROM model_prices WHERE model_id=? ORDER BY version DESC LIMIT 1")
-        .bind(model_id).fetch_optional(db).await?.ok_or_else(AppError::unavailable)
-}
-pub async fn public_models(AxState(s):AxState<State>,h:HeaderMap)->Result<Json<Value>>{
-    auth::require_session(&s,&h).await?;
-    refresh_catalog(&s).await?; // Live catalog refresh on selector open.
-    public_models_data(&s).await
-}
-pub async fn public_models_api(AxState(s):AxState<State>,h:HeaderMap)->Result<Json<Value>>{
-    auth::require_api_key(&s,&h).await?;
-    refresh_catalog(&s).await?; // Live catalog refresh on API lookup.
-    let Json(data)=public_models_data(&s).await?;
-    let v=data["models"].as_array().cloned().unwrap_or_default();
-    Ok(Json(json!({"object":"list","data":v.into_iter().map(|m|json!({"id":m["id"],"object":"model","owned_by":"3apes"})).collect::<Vec<_>>()})))
-}
-async fn public_models_data(s:&State)->Result<Json<Value>>{
-    let rows=sqlx::query_as::<_,(String,String,String,i64,i64)>(
-        "SELECT m.id,m.display_name,m.capability,p.customer_input_rate,p.customer_output_rate FROM models m JOIN model_prices p ON p.id=(SELECT id FROM model_prices WHERE model_id=m.id ORDER BY version DESC LIMIT 1) WHERE m.enabled=1 AND m.available=1 AND m.provider_caps_verified=1 ORDER BY m.display_name")
-        .fetch_all(&s.db).await?;
-    Ok(Json(json!({"models":rows.into_iter().map(|(id,name,capability,input_rate,output_rate)|json!({"id":id,"display_name":name,"capability":capability,"input_rate_nusd_per_million":input_rate,"output_rate_nusd_per_million":output_rate})).collect::<Vec<_>>()})))
-}
-pub async fn admin_models(AxState(s):AxState<State>,h:HeaderMap)->Result<Json<Value>>{
-    let u=auth::require_session(&s,&h).await?;auth::require_admin(&u)?;
-    let list=sqlx::query_as::<_,Model>("SELECT * FROM models ORDER BY last_seen_at DESC").fetch_all(&s.db).await?;
-    Ok(Json(json!({"models":list})))
-}
-pub async fn refresh(AxState(s):AxState<State>,h:HeaderMap)->Result<Json<Value>>{
-    let u=auth::require_session(&s,&h).await?;auth::require_admin(&u)?;
-    let count=refresh_catalog(&s).await?;
-    Ok(Json(json!({"refreshed":count})))
-}
-async fn refresh_catalog(s:&State)->Result<usize>{
-    if s.cfg.provider_base.is_empty(){return Err(AppError::unavailable())}
-    let url=format!("{}/models",s.cfg.provider_base.trim_end_matches('/'));
-    let mut req=s.http.get(url);
-    if !s.cfg.provider_key.is_empty(){req=req.bearer_auth(&s.cfg.provider_key)}
-    let response=req.send().await?;
-    if !response.status().is_success(){return Err(AppError::unavailable())}
-    let obj:Value=response.json().await?;
-    let list=obj.get("data").and_then(Value::as_array).ok_or_else(AppError::unavailable)?;
-    let mut found=Vec::<String>::new();
-    for entry in list {
-        let id=entry.get("id").and_then(Value::as_str).ok_or_else(AppError::unavailable)?;
-        if id.len()>300 || id.is_empty(){return Err(AppError::unavailable())}
-        found.push(id.to_owned());
+async fn save(s: &App, b: Publish) -> Result<Value> {
+    if b.provider_id.is_empty()
+        || b.provider_id.len() > 200
+        || b.name.trim().is_empty()
+        || b.name.len() > 120
+        || !matches!(
+            b.capability.as_str(),
+            "chat" | "embedding" | "image" | "audio"
+        )
+        || !(1..=2_000_000).contains(&b.input_ceiling)
+        || !(1..=100_000).contains(&b.output_ceiling)
+        || !(0..=100_000).contains(&b.markup_bps)
+        || [
+            b.provider_input,
+            b.provider_output,
+            b.customer_input.unwrap_or(0),
+            b.customer_output.unwrap_or(0),
+        ]
+        .iter()
+        .any(|v| !(0..=1_000_000_000_000).contains(v))
+    {
+        return Err(Error::bad("Invalid model configuration"));
     }
-    let mut tx=s.db.begin().await?;
-    // A successful empty catalog is accepted; no provider IDs or credentials exposed to normal users.
-    sqlx::query("UPDATE models SET available=0").execute(&mut *tx).await?;
-    for provider_id in &found {
-        let digest=format!("{:x}",Sha256::digest(provider_id.as_bytes()));
-        let alias=format!("3apes/m-{}",&digest[..16]);
-        sqlx::query("INSERT INTO models(id,provider_id,display_name,capability,last_seen_at) VALUES(?,?,?,?,?) ON CONFLICT(provider_id) DO UPDATE SET available=1,last_seen_at=excluded.last_seen_at")
-            .bind(alias).bind(provider_id).bind(provider_id).bind("chat").bind(core::now())
-            .execute(&mut *tx).await?;
+    if b.enabled && b.capability != "chat" {
+        return Err(Error::bad("Only chat inference implemented"));
     }
+    if b.enabled && !s.cfg.mock {
+        let p = s
+            .provider
+            .as_ref()
+            .ok_or_else(|| Error::bad("Live provider not configured"))?;
+        if !p.approved(
+            &b.provider_id,
+            b.input_ceiling,
+            b.output_ceiling,
+            b.provider_input,
+            b.provider_output,
+        ) {
+            return Err(Error::bad("Model not covered by signed metering policy"));
+        }
+        crate::catalog::refresh(s, true).await?;
+        let fp = crate::catalog::fingerprint(s, &b.provider_id).await?;
+        if !p.catalog_approved(&b.provider_id, &fp) {
+            return Err(Error::bad("Live catalog changed or not approved"));
+        }
+        p.ensure().await?;
+    }
+    if b.enabled && s.cfg.mock && b.provider_id != "mock/chat" {
+        return Err(Error::bad("Only mock model in development mode"));
+    }
+    let a = alias(&b.provider_id);
+    let p = id();
+    let ci = b
+        .customer_input
+        .unwrap_or(marked(b.provider_input, b.markup_bps)?);
+    let co = b
+        .customer_output
+        .unwrap_or(marked(b.provider_output, b.markup_bps)?);
+    let mut tx = s.db.begin().await?;
+    sqlx::query("INSERT INTO models(alias,provider_id,name,capability,enabled,input_ceiling,output_ceiling) VALUES(?,?,?,?,?,?,?) ON CONFLICT(alias) DO UPDATE SET name=excluded.name,capability=excluded.capability,enabled=excluded.enabled,input_ceiling=excluded.input_ceiling,output_ceiling=excluded.output_ceiling").bind(&a).bind(b.provider_id).bind(b.name).bind(b.capability).bind(b.enabled).bind(b.input_ceiling).bind(b.output_ceiling).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO prices(id,alias,provider_input,provider_output,customer_input,customer_output,markup_bps) VALUES(?,?,?,?,?,?,?)").bind(&p).bind(&a).bind(b.provider_input).bind(b.provider_output).bind(ci).bind(co).bind(b.markup_bps).execute(&mut *tx).await?;
+    sqlx::query("UPDATE models SET price_revision=? WHERE alias=?")
+        .bind(&p)
+        .bind(&a)
+        .execute(&mut *tx)
+        .await?;
     tx.commit().await?;
-    Ok(found.len())
+    Ok(json!({"alias":a,"price_revision":p}))
 }
-pub async fn configure(AxState(s):AxState<State>,h:HeaderMap,Path(id):Path<String>,Json(i):Json<ModelConfig>)->Result<Json<Value>>{
-    let u=auth::require_session(&s,&h).await?;auth::require_admin(&u)?;
-    if i.display_name.trim().is_empty()||i.display_name.len()>150||i.max_input_tokens<0||i.max_output_tokens<0||!matches!(i.capability.as_str(),"chat"|"embedding"|"image"|"audio") {return Err(AppError::bad())}
-    let n=sqlx::query("UPDATE models SET display_name=?,capability=?,enabled=?,max_input_tokens=?,max_output_tokens=?,provider_caps_verified=? WHERE id=?")
-        .bind(i.display_name).bind(i.capability).bind(i.enabled as i64).bind(i.max_input_tokens).bind(i.max_output_tokens).bind(i.provider_caps_verified as i64).bind(id)
-        .execute(&s.db).await?.rows_affected();
-    if n!=1 {return Err(AppError::not_found())}
-    Ok(Json(json!({"ok":true})))
+pub async fn publish(
+    State(s): State<App>,
+    h: HeaderMap,
+    Json(b): Json<Publish>,
+) -> Result<Json<Value>> {
+    auth::admin(&s, &h).await?;
+    Ok(Json(save(&s, b).await?))
 }
-fn marked_rate(provider:i64,bps:i64)->Result<i64>{
-    if provider<0||bps<0{return Err(AppError::bad())}
-    let v=(provider as i128).checked_mul(10_000+bps as i128).ok_or_else(AppError::bad)?;
-    i64::try_from((v+9_999)/10_000).map_err(|_|AppError::bad())
-}
-pub async fn set_price(AxState(s):AxState<State>,h:HeaderMap,Path(id):Path<String>,Json(i):Json<PriceInput>)->Result<Json<Value>>{
-    let u=auth::require_session(&s,&h).await?;auth::require_admin(&u)?;
-    if i.markup_bps>1_000_000 {return Err(AppError::bad())}
-    let override_enabled=i.customer_input_override.is_some()||i.customer_output_override.is_some();
-    if i.customer_input_override.is_some()!=i.customer_output_override.is_some(){return Err(AppError::bad())}
-    let input=i.customer_input_override.unwrap_or(marked_rate(i.provider_input_rate,i.markup_bps)?);
-    let output=i.customer_output_override.unwrap_or(marked_rate(i.provider_output_rate,i.markup_bps)?);
-    if input<0||output<0{return Err(AppError::bad())}
-    let mut tx=s.db.begin().await?;
-    let model_exists:Option<i64>=sqlx::query_scalar("SELECT 1 FROM models WHERE id=?").bind(&id).fetch_optional(&mut *tx).await?;
-    if model_exists.is_none(){return Err(AppError::not_found())}
-    let version:i64=sqlx::query_scalar("SELECT COALESCE(MAX(version),0)+1 FROM model_prices WHERE model_id=?")
-        .bind(&id).fetch_one(&mut *tx).await?;
-    sqlx::query("INSERT INTO model_prices(id,model_id,version,provider_input_rate,provider_output_rate,markup_bps,customer_input_rate,customer_output_rate,override_enabled,created_at,actor_user_id) VALUES(?,?,?,?,?,?,?,?,?,?,?)")
-        .bind(core::id()).bind(&id).bind(version).bind(i.provider_input_rate).bind(i.provider_output_rate).bind(i.markup_bps).bind(input).bind(output).bind(override_enabled as i64).bind(core::now()).bind(u.id)
-        .execute(&mut *tx).await?;
-    tx.commit().await?;
-    Ok(Json(json!({"version":version,"input_rate":input,"output_rate":output})))
-}
-#[cfg(test)] mod tests {use super::*;
-    #[test] fn markup_math(){assert_eq!(marked_rate(1_000_000_000,2_000).unwrap(),1_200_000_000);}
+pub async fn seed(s: &App) -> anyhow::Result<()> {
+    if s.cfg.mock {
+        let n: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM models WHERE provider_id='mock/chat'")
+                .fetch_one(&s.db)
+                .await?;
+        if n == 0 {
+            save(
+                s,
+                Publish {
+                    provider_id: "mock/chat".into(),
+                    name: "Mock chat (development)".into(),
+                    capability: "chat".into(),
+                    enabled: true,
+                    input_ceiling: 8192,
+                    output_ceiling: 2048,
+                    provider_input: 100_000_000,
+                    provider_output: 200_000_000,
+                    markup_bps: 2000,
+                    customer_input: None,
+                    customer_output: None,
+                },
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("mock model seed failed"))?;
+        }
+    }
+    Ok(())
 }

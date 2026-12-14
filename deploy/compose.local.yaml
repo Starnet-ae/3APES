@@ -1,21 +1,20 @@
 services:
   router:
     build: ../backend
-    restart: unless-stopped
     ports:
-      - "8080:8080"
+      - '127.0.0.1:8080:8080'
+    env_file: ../backend/.env
     environment:
-      BIND_ADDRESS: "0.0.0.0:8080"
-      SQLITE_PATH: "/data/3apes.db"
-      PUBLIC_ORIGIN: "http://localhost:5173"
-      SIGNUP_ENABLED: "true"
-      INFERENCE_ENABLED: "${INFERENCE_ENABLED:-false}"
-      BOOTSTRAP_ADMIN_EMAIL: "${BOOTSTRAP_ADMIN_EMAIL:-}"
-      BOOTSTRAP_ADMIN_PASSWORD: "${BOOTSTRAP_ADMIN_PASSWORD:-}"
-      PHALA_API_BASE_URL: "${PHALA_API_BASE_URL:-}"
-      PHALA_API_KEY: "${PHALA_API_KEY:-}"
+      BIND_ADDRESS: 0.0.0.0:8080
+      ALLOW_CONTAINER_DEV_BIND: 'true'
+      SQLITE_PATH: /data/3apes.db
+      APP_MODE: development
     volumes:
       - sqlite_data:/data
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
 volumes:
   sqlite_data:
-    name: 3apes_next_sqlite_local
