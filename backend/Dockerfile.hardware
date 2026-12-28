@@ -1,0 +1,17 @@
+# Build only from a reviewed PAP release, pinned by the operator.
+FROM rust:1-bookworm AS build
+ARG THREEAPES_RELEASE_SIGNER_HEX
+ENV THREEAPES_RELEASE_SIGNER_HEX=${THREEAPES_RELEASE_SIGNER_HEX}
+WORKDIR /app
+COPY Cargo.toml Cargo.lock ./
+COPY migrations ./migrations
+COPY src ./src
+RUN test ${#THREEAPES_RELEASE_SIGNER_HEX} -eq 88 && cargo build --release --locked
+FROM debian:bookworm-slim
+ARG PAP_SHA256
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/* && useradd -u 10001 -M -s /usr/sbin/nologin router && mkdir /data && chown router:router /data
+COPY vendor/pap /usr/local/bin/pap
+RUN test ${#PAP_SHA256} -eq 64 && echo "$PAP_SHA256  /usr/local/bin/pap" | sha256sum -c - && chmod 0755 /usr/local/bin/pap
+COPY --from=build /app/target/release/threeapes /usr/local/bin/threeapes
+USER 10001:10001
+ENTRYPOINT ["/usr/local/bin/threeapes"]
