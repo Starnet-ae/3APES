@@ -1,0 +1,21 @@
+# Candidate deployment only. This intentionally refuses production startup.
+# Do not remove the backend's release gate to get a green health check.
+services:
+  router:
+    image: ${ROUTER_IMAGE:?Set approved immutable GHCR digest}
+    environment:
+      APP_MODE: production
+      PUBLIC_ORIGIN: https://3apes.ai
+      BIND_ADDRESS: 0.0.0.0:8080
+      SQLITE_PATH: /data/3apes.db
+      SIGNUP_ENABLED: 'false'
+    volumes:
+      - sqlite_data:/data
+      - /var/run/dstack.sock:/var/run/dstack.sock
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    ports: ['8080:8080']
+volumes:
+  sqlite_data:
