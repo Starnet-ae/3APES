@@ -158,7 +158,7 @@ impl Security {
             revocation_high: AtomicI64::new(min),
         }))
     }
-    fn valid(&self) -> bool {
+    pub(crate) fn valid(&self) -> bool {
         self.policy.not_after > now()
             && self.policy.not_before <= now()
             && self.revocations().unwrap_or(false)

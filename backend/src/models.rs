@@ -71,7 +71,10 @@ pub(crate) async fn discover(s: &App) -> Result<Vec<Value>> {
     p.discovery().await
 }
 pub async fn web_models(State(s): State<App>, h: HeaderMap) -> Result<Json<Value>> {
-    auth::web(&s, &h).await?;
+    let user = auth::web(&s, &h).await?;
+    if let Some(p) = s.provider.as_ref().filter(|p| p.trial()) {
+        return crate::provider::trial::list(&s, p, &user).await;
+    }
     Ok(Json(json!({"data":crate::catalog::public(&s).await?})))
 }
 pub async fn api_models(State(s): State<App>, h: HeaderMap) -> Result<Json<Value>> {

@@ -24,9 +24,9 @@ use tokio_stream::wrappers::ReceiverStream;
 
 #[derive(Deserialize)]
 pub struct ChatSend {
-    model: String,
-    content: String,
-    max_tokens: Option<i64>,
+    pub(crate) model: String,
+    pub(crate) content: String,
+    pub(crate) max_tokens: Option<i64>,
 }
 fn idem(h: &HeaderMap) -> Result<String> {
     match h.get("idempotency-key") {
@@ -160,6 +160,9 @@ pub async fn playground(
 }
 async fn run_api(s: App, a: auth::Identity, h: HeaderMap, mut v: Value) -> Result<Response> {
     live_block(&s)?;
+    if s.provider.as_ref().is_some_and(|p| p.trial()) {
+        return Err(Error::denied());
+    }
     let (alias, max, stream) = validate(&v)?;
     let m = models::selected(&s, alias).await?;
     crate::provider::ready(&s, &m).await?;
@@ -182,6 +185,9 @@ pub async fn chat_send(
     live_block(&s)?;
     if b.content.trim().is_empty() || b.content.len() > 65536 {
         return Err(Error::bad("Invalid message"));
+    }
+    if let Some(p) = s.provider.as_ref().filter(|p| p.trial()) {
+        return crate::provider::trial::chat(&s, p, &a, &h, &c, b).await;
     }
     let m = models::selected(&s, &b.model).await?;
     crate::provider::ready(&s, &m).await?;

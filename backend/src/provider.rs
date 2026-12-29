@@ -17,6 +17,7 @@ use tokio::{
     sync::Mutex,
 };
 use zeroize::Zeroizing;
+pub(crate) mod trial;
 const HOST: &str = "https://inference.phala.com";
 const PROXY: &str = "http://127.0.0.1:4180";
 const CONTROL: &str = "http://127.0.0.1:4183";
@@ -99,7 +100,7 @@ impl Provider {
         crate::security::release_key()?.verify_strict(&raw, &Signature::from_slice(&signature)?)?;
         let policy: Policy = serde_json::from_slice(&raw)?;
         anyhow::ensure!(
-            policy.protocol == "3apes-provider-policy-v2"
+            (policy.protocol == "3apes-provider-policy-v2" || trial::valid_policy(&policy))
                 && policy.current()
                 && lower_hex(&policy.compose_hash, 64)
                 && lower_hex(&policy.app_id, 40)
@@ -169,6 +170,9 @@ impl Provider {
         });
         out.ensure().await?;
         Ok(out)
+    }
+    pub(crate) fn trial(&self) -> bool {
+        self.policy.protocol == trial::PROTOCOL
     }
     pub async fn key(&self) -> anyhow::Result<String> {
         crate::read_secret("PHALA_API_KEY_FILE")
