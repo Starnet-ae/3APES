@@ -320,7 +320,7 @@ impl Provider {
             return Err(blocked());
         }
         let v: Value = response.json().await.map_err(|_| blocked())?;
-        if !receipt_verdict(&v) {
+        if !receipt_verdict(&v, id) {
             return Err(blocked());
         }
         Ok(())
@@ -352,31 +352,49 @@ pub fn receipt_id(v: &str) -> bool {
         && v.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
-fn receipt_verdict(v: &Value) -> bool {
-    let verdict = v
-        .get("verdict")
-        .and_then(Value::as_str)
-        .or_else(|| v.pointer("/verdict/line").and_then(Value::as_str));
-    if !verdict.is_some_and(|s| s == "VERIFIED" || s.starts_with("VERIFIED (")) {
-        return false;
-    }
-    let Some(lines) = v.get("lines").and_then(Value::as_array) else {
-        return false;
-    };
-    [
+// PAP 0.17.0 serve/control.rs serializes Transcript::to_json, not the CLI text.
+// PAP can report verified with skipped checks. Require all six, exactly once.
+fn receipt_verdict(v: &Value, expected_id: &str) -> bool {
+    const REQUIRED: [&str; 6] = [
         "receipt-1",
         "receipt-2",
         "receipt-3",
         "receipt-4",
         "upstream-1",
         "upstream-2",
-    ]
-    .iter()
-    .all(|id| {
-        lines
-            .iter()
-            .any(|l| l["id"].as_str() == Some(*id) && l["status"].as_str() == Some("PASS"))
-    })
+    ];
+    let verdict = &v["verdict"];
+    if !receipt_id(expected_id)
+        || v["receipt_id"].as_str() != Some(expected_id)
+        || verdict["verified"].as_bool() != Some(true)
+        || verdict["passed"].as_u64() != Some(REQUIRED.len() as u64)
+        || verdict["failed"].as_u64() != Some(0)
+        || verdict["skipped"].as_u64() != Some(0)
+    {
+        return false;
+    }
+    let Some(checks) = v["checks"].as_array() else {
+        return false;
+    };
+    let mut seen = [false; 6];
+    let mut note = false;
+    for check in checks {
+        let (Some(id), Some(status)) = (check["id"].as_str(), check["status"].as_str()) else {
+            return false;
+        };
+        if id == "receipt-note" && status == "info" && !note {
+            note = true;
+            continue;
+        }
+        let Some(i) = REQUIRED.iter().position(|required| *required == id) else {
+            return false;
+        };
+        if seen[i] || status != "pass" {
+            return false;
+        }
+        seen[i] = true;
+    }
+    seen.iter().all(|x| *x)
 }
 pub async fn ready(s: &App, m: &Model) -> Result<()> {
     if s.cfg.mock {
@@ -393,7 +411,84 @@ mod tests {
     #[test]
     fn rejects_partial_and_weak_tcb() {
         assert!(!strict_transcript("VERIFIED (6 pass)"));
-        assert!(!receipt_verdict(&serde_json::json!({"verdict":"VERIFIED"})));
+        assert!(!receipt_verdict(
+            &serde_json::json!({"verdict":"VERIFIED"}),
+            "r-123"
+        ));
         assert!(!receipt_id("../test"));
+    }
+}
+
+#[cfg(test)]
+mod pap_017_tests {
+    use super::*;
+    use serde_json::json;
+    fn valid() -> Value {
+        let checks = [
+            "receipt-1",
+            "receipt-2",
+            "receipt-3",
+            "receipt-4",
+            "upstream-1",
+            "upstream-2",
+        ]
+        .iter()
+        .map(|id| json!({"id":id,"status":"pass","detail":"ok"}))
+        .collect::<Vec<_>>();
+        json!({"receipt_id":"r-123","checks":checks,"verdict":{"verified":true,"passed":6,"failed":0,"skipped":0,"workload_keyset_digest":null}})
+    }
+
+    #[test]
+    fn accepts_only_matching_id_and_all_checks() {
+        let mut v = valid();
+        assert!(receipt_verdict(&v, "r-123"));
+        assert!(!receipt_verdict(&v, "r-456"));
+        let info = json!({"id":"receipt-note","status":"info"});
+        v["checks"].as_array_mut().unwrap().insert(3, info.clone());
+        assert!(receipt_verdict(&v, "r-123"));
+        v["checks"].as_array_mut().unwrap().push(info);
+        assert!(!receipt_verdict(&v, "r-123"));
+    }
+    #[test]
+    fn rejects_partial_or_inconsistent_verdicts() {
+        for (field, bad) in [
+            ("verified", json!(false)),
+            ("failed", json!(1)),
+            ("passed", json!(5)),
+            ("skipped", json!(1)),
+            ("passed", json!(true)),
+        ] {
+            let mut v = valid();
+            v["verdict"][field] = bad;
+            assert!(!receipt_verdict(&v, "r-123"));
+        }
+        for field in ["verdict", "receipt_id", "checks"] {
+            let mut v = valid();
+            v.as_object_mut().unwrap().remove(field);
+            assert!(!receipt_verdict(&v, "r-123"));
+        }
+    }
+    #[test]
+    fn rejects_missing_extra_or_failed_checks() {
+        for i in 0..6 {
+            for status in ["skip", "fail", "info", "PASS"] {
+                let mut v = valid();
+                v["checks"][i]["status"] = json!(status);
+                assert!(!receipt_verdict(&v, "r-123"));
+            }
+            let mut v = valid();
+            v["checks"].as_array_mut().unwrap().remove(i);
+            assert!(!receipt_verdict(&v, "r-123"));
+        }
+        for extra in [
+            json!({"id":"receipt-1","status":"pass"}),
+            json!({"id":"receipt-note","status":"fail"}),
+            json!({"id":"unknown","status":"info"}),
+            Value::Null,
+        ] {
+            let mut v = valid();
+            v["checks"].as_array_mut().unwrap().push(extra);
+            assert!(!receipt_verdict(&v, "r-123"));
+        }
     }
 }
