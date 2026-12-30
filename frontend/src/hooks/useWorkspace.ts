@@ -167,6 +167,7 @@ export function useWorkspace() {
         setUser(null);
         setChat("");
         selected.current = "";
+        setPrompt("");setDraft("");setErr("");setModel("");
         setChats([]);
         setMessages([]);
         setModels([]);

@@ -10,6 +10,7 @@ pub(super) fn exec_json(r: &sqlx::sqlite::SqliteRow) -> Value {
 // The legacy daily array remains available for API clients. Attribution is a
 // separate durable rollup, scoped to the exact key for developer credentials.
 async fn usage(s: &App, a: auth::Identity) -> Result<Json<Value>> {
+    if crate::beta::active(s) {return crate::beta::usage(s,&a).await}
     let mut tx = s.db.begin().await?;
     let w = sqlx::query("SELECT balance,reserved FROM wallets WHERE user_id=?")
         .bind(&a.user)

@@ -38,6 +38,7 @@ pub fn router(s: App) -> Router {
         .route("/v1/chat/completions", post(inference::developer))
         .route("/api/usage", get(billing::web_usage))
         .route("/v1/usage", get(billing::api_usage))
+        .route("/api/admin/beta", get(crate::beta::status).post(crate::beta::change))
         .route("/api/admin/users", get(billing::users))
         .route("/api/admin/grants", post(billing::grant))
         .route(

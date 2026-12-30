@@ -78,7 +78,13 @@ pub async fn web_models(State(s): State<App>, h: HeaderMap) -> Result<Json<Value
     Ok(Json(json!({"data":crate::catalog::public(&s).await?})))
 }
 pub async fn api_models(State(s): State<App>, h: HeaderMap) -> Result<Json<Value>> {
-    auth::api(&s, &h).await?;
+    let a=auth::api(&s, &h).await?;
+    if let Some(p)=s.provider.as_ref().filter(|p|p.trial()){
+        let Json(mut data)=crate::provider::trial::list(&s,p,&a).await?;
+        if let Some(rows)=data["data"].as_array_mut(){rows.retain(|m|m["enabled"]==true);}
+        data["object"]=json!("list");
+        return Ok(Json(data))
+    }
     let data = crate::catalog::public(&s)
         .await?
         .into_iter()

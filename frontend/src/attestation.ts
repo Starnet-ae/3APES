@@ -67,7 +67,7 @@ export async function verifyEvidence(
     e.manifest.length > 65536
   )
     throw new Error("Bad evidence sizes");
-  const quote = unhex(e.quote),
+  const wireQuote = unhex(e.quote),
     manifest = unhex(e.manifest),
     signature = unhex(e.signature, 64),
     serverKey = unhex(e.server_key, 32);
@@ -97,15 +97,24 @@ export async function verifyEvidence(
     e.expires > Math.min(m.not_after, now + 86400 + 60)
   )
     throw new Error("Expired or unapproved release");
-  if (quote.length < 636) throw new Error("Quote too short");
-  const v = new DataView(quote.buffer, quote.byteOffset, quote.byteLength);
+  if (wireQuote.length < 636) throw new Error("Quote too short");
+  const v = new DataView(wireQuote.buffer, wireQuote.byteOffset, wireQuote.byteLength);
   if (
     v.getUint16(0, true) !== 4 ||
     v.getUint16(2, true) !== 2 ||
-    v.getUint32(4, true) !== 0x81 ||
-    v.getUint32(632, true) !== quote.length - 636
+    v.getUint32(4, true) !== 0x81
   )
     throw new Error("Unsupported TDX quote format");
+  // This dstack deployment returned a 4940-byte quote in a 5010-byte
+  // buffer. Permit only that exact zero-filled suffix or exact framing.
+  const size = 636 + v.getUint32(632, true);
+  if (
+    size !== wireQuote.length &&
+    !(size === 4940 && wireQuote.length === 5010 &&
+      wireQuote.subarray(size).every((byte) => byte === 0))
+  )
+    throw new Error("Invalid TDX quote length or padding");
+  const quote = wireQuote.slice(0, size);
   // The dependency verifies the Intel trust chain, signatures and revocation collateral. Only UpToDate accepted.
   const report = await getCollateralAndVerify(quote);
   if (report.status !== "UpToDate")

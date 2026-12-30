@@ -160,8 +160,9 @@ pub async fn playground(
 }
 async fn run_api(s: App, a: auth::Identity, h: HeaderMap, mut v: Value) -> Result<Response> {
     live_block(&s)?;
-    if s.provider.as_ref().is_some_and(|p| p.trial()) {
-        return Err(Error::denied());
+    if let Some(p)=s.provider.as_ref().filter(|p| p.trial()){
+        let (model,_,stream)=validate(&v)?;
+        return crate::provider::trial::stateless(&s,p,&a,model,&v,stream,idem(&h)?).await;
     }
     let (alias, max, stream) = validate(&v)?;
     let m = models::selected(&s, alias).await?;

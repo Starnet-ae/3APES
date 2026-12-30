@@ -2,6 +2,7 @@ export type User = {
   id: string;
   email: string;
   admin: boolean;
+  remaining?:number|null;
   balance: number;
   reserved: number;
 };

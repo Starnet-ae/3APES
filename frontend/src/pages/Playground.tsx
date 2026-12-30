@@ -21,8 +21,7 @@ export default function Playground({
     <>
       <h3>Stateless request playground</h3>
       <p>
-        Requests use your shared wallet. Raw prompts and responses are not
-        stored. Tool definitions are transported, not executed.
+        Text only. The operator pays for inference. Responses appear after verification. Use at most 512 output tokens.
       </p>
       <Button
         onClick={() =>

@@ -1,7 +1,7 @@
 import { useState } from "react";
 import type { FormEvent } from "react";
 import { api, setToken } from "../api";
-import Button from "../components/Button";
+
 
 export default function Auth({ onLogin }: { onLogin: () => Promise<void> }) {
   const reset = new URLSearchParams(location.hash.slice(1)).get("reset");
@@ -111,26 +111,7 @@ export default function Auth({ onLogin }: { onLogin: () => Promise<void> }) {
                   ? "Create account"
                   : "Sign in"}
         </button>
-        <div className="formlinks">
-          <Button
-            onClick={() => {
-              setMode(mode === "login" ? "register" : "login");
-              setError("");
-            }}
-          >
-            {mode === "login" ? "Create account" : "Back to sign in"}
-          </Button>
-          {mode === "login" && (
-            <Button
-              onClick={() => {
-                setMode("forgot");
-                setError("");
-              }}
-            >
-              Forgot password?
-            </Button>
-          )}
-        </div>
+        <p>Private beta · Sign in with your invitation.</p>
         {error && (
           <p role="status" className="notice">
             {error}

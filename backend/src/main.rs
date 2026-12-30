@@ -2,6 +2,7 @@
 mod app;
 mod auth;
 mod billing;
+mod beta;
 mod catalog;
 mod chat;
 mod config;
@@ -98,6 +99,10 @@ async fn main() -> anyhow::Result<()> {
         provider,
         catalog_lock: Arc::new(tokio::sync::Mutex::new(())),
     };
+    if beta::active(&s) {
+        anyhow::ensure!(!s.cfg.signup && secure, "Private beta requires closed signup");
+        beta::init(&s.db).await?;
+    }
     auth::bootstrap(&s).await?;
     models::seed(&s).await?;
     let maintenance = s.clone();

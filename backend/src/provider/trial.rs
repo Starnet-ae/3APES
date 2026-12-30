@@ -1,4 +1,4 @@
-//! Operator-funded hardware test. No commercial model, price or wallet rows.
+//! Operator-funded, invite-only hardware test. No commercial model, price or wallet rows.
 //! Protocol v1 binds the exact trial profile below through the signed router image.
 use super::*;
 use crate::{auth::Identity, inference::ChatSend};
@@ -11,11 +11,11 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use sqlx::{Row, SqlitePool};
 
-pub(super) const PROTOCOL: &str = "3apes-admin-qwen-trial-v1";
+pub(super) const PROTOCOL: &str = "3apes-invite-qwen-beta-v1";
 const MODEL: &str = "qwen/qwen-2.5-7b-instruct";
 const FP: &str = "d9e603c9523b16bdaf2576eaaaefab5eb6cbf916e99982a07974e59615c2b512";
-const ALIAS: &str = "qwen-admin-trial";
-const LIMIT: i64 = 20;
+const ALIAS: &str = "qwen-beta";
+
 const CLAIMS: [&str; 4] = [
     "tee_attested=hardware_proven",
     "tcb_up_to_date=hardware_proven",
@@ -38,7 +38,7 @@ fn operator(a: &Identity) -> bool {
     a.admin && a.key.is_none()
 }
 fn gate(s: &App, p: &Provider, a: &Identity) -> Result<()> {
-    if !operator(a)
+    if !(operator(a) || a.key.is_some() || a.user.starts_with("guest-"))
         || s.cfg.mock
         || s.cfg.signup
         || !valid_policy(&p.policy)
@@ -57,13 +57,14 @@ async fn catalog(s: &App, fresh: bool) -> Result<()> {
     Ok(())
 }
 pub(crate) async fn list(s: &App, p: &Provider, a: &Identity) -> Result<Json<Value>> {
-    if !a.admin {
+    if !crate::beta::member(&s.db, &a.user).await? {
         return Ok(Json(json!({"data":[]})));
     }
     gate(s, p, a)?;
     catalog(s, false).await?;
+    let on = crate::beta::enabled(&s.db).await?;
     Ok(Json(
-        json!({"data":[{"id":ALIAS,"name":"Qwen 2.5 7B · Admin trial · synthetic text only","capability":"chat","enabled":true,"status":"available","input_ceiling":8192,"output_ceiling":512,"customer_input":0,"customer_output":0}]}),
+        json!({"data":[{"id":ALIAS,"name":"Qwen 2.5 7B · Private beta · synthetic text only","capability":"chat","object":"model","created":0,"owned_by":"3apes","enabled":on,"status":if on{"available"}else{"paused"},"input_ceiling":8192,"output_ceiling":512,"customer_input":0,"customer_output":0}]}),
     ))
 }
 fn pin(v: &Value, t: i64) -> Result<(String, i64)> {
@@ -127,6 +128,31 @@ async fn session(p: &Provider) -> Result<(String, i64)> {
     )
 }
 // Count even ambiguous failures. No automatic resubmission or reset on chat deletion.
+async fn reserve(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    user: &str,
+    chat: Option<&str>,
+    idem: &str,
+    sid: &str,
+    key: Option<&str>,
+) -> Result<String> {
+    let id = crate::id();
+    let source = if chat.is_some() {
+        "chat"
+    } else if key.is_some() {
+        "api"
+    } else {
+        "playground"
+    };
+    let n=sqlx::query("INSERT OR IGNORE INTO beta_attempts(id,owner,chat,idem,sid,key_id,source) SELECT ?,?,?,?,?,?,? FROM users u JOIN beta_scope b ON b.slot=1 WHERE u.id=? AND b.enabled=1 AND (u.role='admin' OR (u.id=b.guest AND ?='chat' AND (SELECT count(*) FROM beta_attempts WHERE owner=u.id)<b.allowance))")
+ .bind(&id).bind(user).bind(chat).bind(idem).bind(sid).bind(key).bind(source).bind(user).bind(source).execute(&mut **tx).await?.rows_affected();
+    if n != 1 {
+        return Err(Error::conflict(
+            "Check invitation, remaining attempts, model status or duplicate request",
+        ));
+    }
+    Ok(id)
+}
 async fn claim(
     db: &SqlitePool,
     user: &str,
@@ -135,16 +161,20 @@ async fn claim(
     sid: &str,
 ) -> Result<(String, Vec<Value>)> {
     let mut tx = db.begin().await?;
-    sqlx::query("CREATE TABLE IF NOT EXISTS qwen_trial_attempts(id TEXT PRIMARY KEY,chat TEXT NOT NULL,idem TEXT NOT NULL UNIQUE,sid TEXT NOT NULL,ts INTEGER NOT NULL DEFAULT(unixepoch()),receipt TEXT UNIQUE)").execute(&mut *tx).await?;
-    let id = crate::id();
-    let ok=sqlx::query("INSERT OR IGNORE INTO qwen_trial_attempts(id,chat,idem,sid) SELECT ?,?,?,? WHERE (SELECT count(*) FROM qwen_trial_attempts) < ? AND EXISTS(SELECT 1 FROM chats c JOIN users u ON u.id=c.user_id WHERE c.id=? AND u.id=? AND u.role='admin' AND c.busy IS NULL)")
- .bind(&id).bind(chat).bind(idem).bind(sid).bind(LIMIT).bind(chat).bind(user).execute(&mut *tx).await?.rows_affected();
+    let id = reserve(&mut tx, user, Some(chat), idem, sid, None).await?;
+    let ok = sqlx::query_scalar::<_, i64>(
+        "SELECT count(*) FROM chats WHERE id=? AND user_id=? AND busy IS NULL",
+    )
+    .bind(chat)
+    .bind(user)
+    .fetch_one(&mut *tx)
+    .await?;
     if ok != 1 {
         return Err(Error::conflict(
             "Check chat ownership, duplicate request or trial limit",
         ));
     }
-    let rows=sqlx::query("SELECT m.role,m.content,t.receipt FROM messages m LEFT JOIN qwen_trial_attempts t ON t.id=m.request_id AND t.chat=m.chat_id WHERE m.chat_id=? ORDER BY m.seq LIMIT 41").bind(chat).fetch_all(&mut *tx).await?;
+    let rows=sqlx::query("SELECT m.role,m.content,t.receipt FROM messages m LEFT JOIN beta_attempts t ON t.id=m.request_id AND t.chat=m.chat_id WHERE m.chat_id=? ORDER BY m.seq LIMIT 41").bind(chat).fetch_all(&mut *tx).await?;
     let mut msgs = Vec::new();
     for row in rows {
         if row.get::<Option<String>, _>("receipt").is_none() {
@@ -182,7 +212,12 @@ fn response(v: &Value, max: i64) -> Result<&str> {
 fn request(msgs: &[Value], max: i64, sid: &str) -> Value {
     json!({"model":MODEL,"messages":msgs,"stream":false,"max_tokens":max,"provider":{"aci_verified":true,"zdr":true,"aci_session_ids":[sid]}})
 }
-async fn infer(p: &Provider, msgs: &[Value], max: i64, sid: &str) -> Result<(String, String)> {
+async fn infer(
+    p: &Provider,
+    msgs: &[Value],
+    max: i64,
+    sid: &str,
+) -> Result<(String, String, i64, i64, String)> {
     let key = Zeroizing::new(p.key().await.map_err(|_| blocked())?);
     let body = request(msgs, max, sid);
     let mut res = p
@@ -215,7 +250,18 @@ async fn infer(p: &Provider, msgs: &[Value], max: i64, sid: &str) -> Result<(Str
     let answer = response(&v, max)?.to_owned();
     tokio::time::sleep(Duration::from_secs(2)).await;
     p.receipt(&receipt, key.as_str()).await?;
-    Ok((receipt, answer))
+    Ok((
+        receipt,
+        answer,
+        v["usage"]["prompt_tokens"].as_i64().ok_or_else(blocked)?,
+        v["usage"]["completion_tokens"]
+            .as_i64()
+            .ok_or_else(blocked)?,
+        v["choices"][0]["finish_reason"]
+            .as_str()
+            .ok_or_else(blocked)?
+            .into(),
+    ))
 }
 pub(crate) async fn chat(
     s: &App,
@@ -226,6 +272,9 @@ pub(crate) async fn chat(
     b: ChatSend,
 ) -> Result<Response> {
     gate(s, p, a)?;
+    if a.key.is_some() {
+        return Err(Error::denied());
+    }
     if b.model != ALIAS || b.content.len() > 2048 || b.content.trim().is_empty() {
         return Err(Error::bad(
             "Use Qwen trial with 1–2048 bytes of synthetic text",
@@ -255,16 +304,99 @@ pub(crate) async fn chat(
     if now() + 100 >= end {
         return Err(blocked());
     }
-    let (receipt, text) = infer(p, &msgs, max, &sid).await?;
+    let (receipt, text, i, o, finish) = infer(p, &msgs, max, &sid).await?;
     gate(s, p, a)?;
     if now() >= end {
         return Err(blocked());
     }
-    persist(&s.db, c, &id, seq, &b.content, &text, &receipt).await?;
-    let delta = json!({"choices":[{"index":0,"delta":{"role":"assistant","content":text}}]});
-    let events = [delta.to_string(), "[DONE]".to_owned()]
+    persist(&s.db, c, &id, seq, &b.content, &text, &receipt, i, o).await?;
+    Ok(render(&id, text, i, o, finish, true))
+}
+fn render(id: &str, text: String, i: i64, o: i64, finish: String, stream: bool) -> Response {
+    let mut result = json!({"id":format!("chatcmpl-{id}"),"created":now(),"model":ALIAS,"object":"chat.completion","usage":{"prompt_tokens":i,"completion_tokens":o,"total_tokens":i+o},"choices":[{"index":0,"message":{"role":"assistant","content":text},"finish_reason":finish}]});
+    if !stream {
+        return Json(result).into_response();
+    }
+    result["object"] = json!("chat.completion.chunk");
+    result["choices"] =
+        json!([{"index":0,"delta":{"role":"assistant","content":text},"finish_reason":null}]);
+    let mut last = result.clone();
+    result.as_object_mut().unwrap().remove("usage");
+    last["choices"] = json!([{"index":0,"delta":{},"finish_reason":finish}]);
+    let events = [result.to_string(), last.to_string(), "[DONE]".to_owned()]
         .map(|v| Ok::<_, std::convert::Infallible>(Event::default().data(v)));
-    Ok(Sse::new(tokio_stream::iter(events)).into_response())
+    Sse::new(tokio_stream::iter(events)).into_response()
+}
+pub(crate) async fn stateless(
+    s: &App,
+    p: &Provider,
+    a: &Identity,
+    model: &str,
+    v: &Value,
+    stream: bool,
+    idem: String,
+) -> Result<Response> {
+    gate(s, p, a)?;
+    if !operator(a) && a.key.is_none() {
+        return Err(Error::denied());
+    }
+    if model != ALIAS
+        || v.as_object().ok_or_else(blocked)?.keys().any(|k| {
+            !matches!(
+                k.as_str(),
+                "model" | "messages" | "stream" | "max_tokens" | "max_completion_tokens"
+            )
+        })
+    {
+        return Err(Error::bad(
+            "Beta supports text messages, stream and a token limit only",
+        ));
+    }
+    let msgs = v["messages"].as_array().ok_or_else(blocked)?;
+    let max = v
+        .get("max_tokens")
+        .or_else(|| v.get("max_completion_tokens"))
+        .map_or(512, |n| n.as_i64().unwrap_or(0));
+    if msgs.is_empty()
+        || !(1..=512).contains(&max)
+        || serde_json::to_vec(msgs).map_err(|_| blocked())?.len() > 8192
+        || msgs.iter().any(|m| {
+            !matches!(m["role"].as_str(), Some("user" | "system" | "assistant"))
+                || !m["content"].is_string()
+                || m.as_object().map_or(0, |o| o.len()) != 2
+        })
+    {
+        return Err(Error::bad(
+            "Use text only, 8192 bytes of context and 1–512 output tokens",
+        ));
+    }
+    let _guard = ACTIVE
+        .try_lock()
+        .map_err(|_| Error::conflict("Beta busy"))?;
+    catalog(s, true).await?;
+    let (sid, end) = session(p).await?;
+    gate(s, p, a)?;
+    let mut tx = s.db.begin().await?;
+    let id = reserve(&mut tx, &a.user, None, &idem, &sid, a.key.as_deref()).await?;
+    tx.commit().await?;
+    let (receipt, text, i, o, finish) = infer(p, msgs, max, &sid).await?;
+    gate(s, p, a)?;
+    if now() >= end {
+        return Err(blocked());
+    }
+    let n =
+        sqlx::query("UPDATE beta_attempts SET receipt=?,i=?,o=? WHERE id=? AND receipt IS NULL")
+            .bind(hex::encode(Sha256::digest(receipt)))
+            .bind(i)
+            .bind(o)
+            .bind(&id)
+            .execute(&s.db)
+            .await?
+            .rows_affected();
+    if n != 1 {
+        return Err(blocked());
+    }
+    Ok(render(&id, text, i, o, finish, stream))
 }
 async fn persist(
     db: &SqlitePool,
@@ -274,13 +406,15 @@ async fn persist(
     user: &str,
     text: &str,
     receipt: &str,
+    i: i64,
+    o: i64,
 ) -> Result<()> {
     let mut tx = db.begin().await?;
     if sqlx::query(
-        "UPDATE qwen_trial_attempts SET receipt=? WHERE id=? AND chat=? AND receipt IS NULL",
+        "UPDATE beta_attempts SET receipt=?,i=?,o=? WHERE id=? AND chat=? AND receipt IS NULL AND EXISTS(SELECT 1 FROM users u JOIN beta_scope b ON b.slot=1 WHERE u.id=beta_attempts.owner AND (u.role='admin' OR u.id=b.guest))",
     )
     .bind(hex::encode(Sha256::digest(receipt)))
-    .bind(id)
+    .bind(i).bind(o).bind(id)
     .bind(c)
     .execute(&mut *tx)
     .await?
@@ -364,7 +498,7 @@ mod tests {
         assert!(operator(&a));
         a.key = Some("api".into());
         assert!(!operator(&a));
-        let mut p:Policy=serde_json::from_str(r#"{"protocol": "3apes-admin-qwen-trial-v1", "models": {}, "session_ids": [], "not_before": 1, "not_after": 600, "app_id": "6d86f66284694c6aa0db98edcf538248aeb3f10f", "kms_root": "026f8ca0d039b0b110583a126420fbc738c5bea4870175a2247f8ea22044635bee", "compose_hash": "9eb88e1681f6e177beb1fb61835f5d1bc4511970f5450798902df42082e057c6"}"#).unwrap();
+        let mut p:Policy=serde_json::from_str(r#"{"protocol": "3apes-invite-qwen-beta-v1", "models": {}, "session_ids": [], "not_before": 1, "not_after": 600, "app_id": "6d86f66284694c6aa0db98edcf538248aeb3f10f", "kms_root": "026f8ca0d039b0b110583a126420fbc738c5bea4870175a2247f8ea22044635bee", "compose_hash": "9eb88e1681f6e177beb1fb61835f5d1bc4511970f5450798902df42082e057c6"}"#).unwrap();
         assert!(valid_policy(&p));
         p.session_ids.push("a".repeat(64));
         assert!(!valid_policy(&p));
@@ -396,6 +530,7 @@ mod tests {
             .await
             .unwrap();
         sqlx::migrate!().run(&db).await.unwrap();
+        crate::beta::init(&db).await.unwrap();
         for (u, role) in [("a", "admin"), ("b", "user")] {
             sqlx::query("INSERT INTO users(id,email,password_hash,role) VALUES(?,?,'fake',?)")
                 .bind(u)
@@ -416,24 +551,40 @@ mod tests {
         let (id, msgs) = claim(&db, "a", "a", "first", "s").await.unwrap();
         assert!(msgs.is_empty());
         assert!(claim(&db, "a", "a", "first", "s").await.is_err());
-        persist(&db, "a", &id, 0, "hi", "OK", "proof")
+        persist(&db, "a", &id, 0, "hi", "OK", "proof", 34, 2)
             .await
             .unwrap();
         let (id, msgs) = claim(&db, "a", "a", "second", "s").await.unwrap();
         assert_eq!(msgs.len(), 2);
-        assert!(persist(&db, "a", &id, 2, "hi", "OK", "proof")
+        assert!(persist(&db, "a", &id, 2, "hi", "OK", "proof", 34, 2)
             .await
             .is_err());
-        for i in 2..LIMIT {
+        sqlx::query("UPDATE beta_scope SET guest='b',allowance=1")
+            .execute(&db)
+            .await
+            .unwrap();
+        assert!(claim(&db, "b", "a", "foreign", "s").await.is_err());
+        claim(&db, "b", "b", "test", "s").await.unwrap();
+        assert!(claim(&db, "b", "b", "extra", "s").await.is_err());
+        let mut tx = db.begin().await.unwrap();
+        assert!(reserve(&mut tx, "b", None, "api", "s", Some("key"))
+            .await
+            .is_err());
+        tx.rollback().await.unwrap();
+        for i in 2..22 {
             claim(&db, "a", "a", &i.to_string(), "s").await.unwrap();
         }
-        assert!(claim(&db, "a", "a", "extra", "s").await.is_err());
+        sqlx::query("UPDATE beta_scope SET enabled=0")
+            .execute(&db)
+            .await
+            .unwrap();
+        assert!(claim(&db, "a", "a", "paused", "s").await.is_err());
         for (table, n) in [
             ("messages", 2),
             ("executions", 0),
             ("prices", 0),
             ("wallets", 0),
-            ("qwen_trial_attempts", LIMIT),
+            ("beta_attempts", 23),
         ] {
             assert_eq!(
                 sqlx::query_scalar::<_, i64>(&format!("SELECT count(*) FROM {table}"))

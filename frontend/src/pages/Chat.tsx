@@ -37,7 +37,7 @@ export default function ChatPage(props: Props) {
             </div>
             <h1>What are we working on?</h1>
             <p>
-              Choose a model and start a conversation. Acceptance testing only.
+              Use synthetic text only. Each reply is checked before it appears.
             </p>
           </div>
         ) : (
