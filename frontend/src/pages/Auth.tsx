@@ -1,7 +1,7 @@
-import { useState } from "react";
+import { useState, useEffect } from "react";
 import type { FormEvent } from "react";
 import { api, setToken } from "../api";
-
+import Button from "../components/Button";
 
 export default function Auth({ onLogin }: { onLogin: () => Promise<void> }) {
   const reset = new URLSearchParams(location.hash.slice(1)).get("reset");
@@ -10,6 +10,15 @@ export default function Auth({ onLogin }: { onLogin: () => Promise<void> }) {
     [password, setPassword] = useState(""),
     [error, setError] = useState(""),
     [busy, setBusy] = useState(false);
+  const [access, setAccess] = useState({
+    signup_enabled: false,
+    password_reset_enabled: false,
+  });
+  useEffect(() => {
+    api("/api/security/status")
+      .then(setAccess)
+      .catch(() => {});
+  }, []);
   async function submit(e: FormEvent) {
     e.preventDefault();
     setBusy(true);
@@ -44,7 +53,7 @@ export default function Auth({ onLogin }: { onLogin: () => Promise<void> }) {
     <div className="landing">
       <div className="brand large">
         3<span>apes</span>
-        <sup>TEST</sup>
+        <sup>RC</sup>
       </div>
       <div className="hero">
         <h1>
@@ -111,7 +120,28 @@ export default function Auth({ onLogin }: { onLogin: () => Promise<void> }) {
                   ? "Create account"
                   : "Sign in"}
         </button>
-        <p>Private beta · Sign in with your invitation.</p>
+        <div className="formlinks">
+          {(mode !== "login" || access.signup_enabled) && (
+            <Button
+              onClick={() => {
+                setMode(mode === "login" ? "register" : "login");
+                setError("");
+              }}
+            >
+              {mode === "login" ? "Create account" : "Back to sign in"}
+            </Button>
+          )}
+          {mode === "login" && access.password_reset_enabled && (
+            <Button
+              onClick={() => {
+                setMode("forgot");
+                setError("");
+              }}
+            >
+              Forgot password?
+            </Button>
+          )}
+        </div>
         {error && (
           <p role="status" className="notice">
             {error}

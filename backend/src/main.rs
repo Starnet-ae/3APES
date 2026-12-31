@@ -1,8 +1,8 @@
 //! Binary composition root: initialize dependencies, enforce mode, and serve.
 mod app;
 mod auth;
-mod billing;
 mod beta;
+mod billing;
 mod catalog;
 mod chat;
 mod config;
@@ -91,6 +91,23 @@ async fn main() -> anyhow::Result<()> {
     } else {
         None
     };
+    if let Some(sec) = security.as_ref() {
+        if sec.delegated() {
+            let p = provider
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("Signed provider required"))?;
+            anyhow::ensure!(
+                p.rotating() && sec.binds(cfg.signup, cfg.developer_tls, &p.policy_hash),
+                "Signed capabilities or metering policy mismatch"
+            );
+            sec.watch(db.clone()).await?;
+        } else {
+            anyhow::ensure!(
+                !cfg.signup && (!cfg.developer_tls || provider.as_ref().is_some_and(|p| p.trial())),
+                "Legacy release cannot open public access"
+            );
+        }
+    }
     let s = App {
         db,
         http,
@@ -100,7 +117,10 @@ async fn main() -> anyhow::Result<()> {
         catalog_lock: Arc::new(tokio::sync::Mutex::new(())),
     };
     if beta::active(&s) {
-        anyhow::ensure!(!s.cfg.signup && secure, "Private beta requires closed signup");
+        anyhow::ensure!(
+            !s.cfg.signup && secure,
+            "Private beta requires closed signup"
+        );
         beta::init(&s.db).await?;
     }
     auth::bootstrap(&s).await?;

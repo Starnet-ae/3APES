@@ -58,12 +58,33 @@ pub(crate) struct Bound {
     all_billable_units_covered: bool,
     catalog_sha256: String,
     session_ids: Vec<String>,
+    #[serde(default)]
+    target: Option<SessionTarget>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SessionTarget {
+    upstream_name: String,
+    app_id: String,
+    compose_hash: String,
+    os_image_hash: String,
+    devices: u64,
+}
+impl SessionTarget {
+    fn valid(&self) -> bool {
+        !self.upstream_name.is_empty()
+            && lower_hex(&self.app_id, 40)
+            && lower_hex(&self.compose_hash, 64)
+            && lower_hex(&self.os_image_hash, 64)
+            && (1..=128).contains(&self.devices)
+    }
 }
 struct Runtime {
     child: Child,
     verified_at: Option<Instant>,
 }
 pub struct Provider {
+    pub(crate) policy_hash: String,
     policy: Policy,
     runtime: Mutex<Runtime>,
     http: reqwest::Client,
@@ -99,13 +120,25 @@ impl Provider {
         );
         crate::security::release_key()?.verify_strict(&raw, &Signature::from_slice(&signature)?)?;
         let policy: Policy = serde_json::from_slice(&raw)?;
+        let rotating = policy.protocol == "3apes-provider-policy-v3"
+            && policy.session_ids.is_empty()
+            && policy.models.keys().all(|pid| {
+                !pid.is_empty()
+                    && pid.len() <= 256
+                    && !pid.starts_with('-')
+                    && pid
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"/-_.:".contains(&b))
+            });
         anyhow::ensure!(
-            (policy.protocol == "3apes-provider-policy-v2" || trial::valid_policy(&policy))
+            (rotating
+                || policy.protocol == "3apes-provider-policy-v2"
+                || trial::valid_policy(&policy))
                 && policy.current()
                 && lower_hex(&policy.compose_hash, 64)
                 && lower_hex(&policy.app_id, 40)
                 && lower_hex(&policy.kms_root, 66)
-                && (policy.models.is_empty() || !policy.session_ids.is_empty())
+                && (rotating || policy.models.is_empty() || !policy.session_ids.is_empty())
                 && policy.session_ids.len() <= 1024
                 && policy.session_ids.iter().all(|x| lower_hex(x, 64))
                 && policy.models.values().all(|b| b.capability == "chat"
@@ -116,7 +149,12 @@ impl Provider {
                     && b.all_billable_units_covered
                     && !b.evidence_ref.trim().is_empty()
                     && lower_hex(&b.catalog_sha256, 64)
-                    && !b.session_ids.is_empty()
+                    && (if rotating {
+                        b.session_ids.is_empty()
+                            && b.target.as_ref().is_some_and(SessionTarget::valid)
+                    } else {
+                        b.target.is_none() && !b.session_ids.is_empty()
+                    })
                     && b.session_ids.iter().all(|x| policy.session_ids.contains(x))),
             "invalid provider policy"
         );
@@ -161,6 +199,7 @@ impl Provider {
             .no_proxy()
             .build()?;
         let out = Arc::new(Self {
+            policy_hash: hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&raw)),
             policy,
             runtime: Mutex::new(Runtime {
                 child,
@@ -223,7 +262,7 @@ impl Provider {
             return Err(blocked());
         }
         if r.verified_at
-            .is_some_and(|t| t.elapsed() < Duration::from_secs(86400))
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(300))
         {
             return Ok(());
         }
@@ -284,18 +323,38 @@ impl Provider {
         let v: Value = serde_json::from_slice(&bytes).map_err(|_| blocked())?;
         v["data"].as_array().cloned().ok_or_else(blocked)
     }
-    pub async fn send(&self, mut body: Value) -> Result<(reqwest::Response, Zeroizing<String>)> {
+    pub(crate) fn rotating(&self) -> bool {
+        self.policy.protocol == "3apes-provider-policy-v3"
+    }
+    pub(crate) async fn selected_sessions(&self, pid: &str) -> Result<Vec<String>> {
+        let bound = self.policy.models.get(pid).ok_or_else(blocked)?;
+        if let Some(target) = &bound.target {
+            let (id, end) = trial::resolve(self, pid, target).await?;
+            if end <= crate::now() + 190 || !self.policy.current() {
+                return Err(blocked());
+            }
+            return Ok(vec![id]);
+        }
+        Ok(bound.session_ids.clone())
+    }
+    pub async fn send(
+        &self,
+        mut body: Value,
+        sessions: Vec<String>,
+    ) -> Result<(reqwest::Response, Zeroizing<String>)> {
         self.ensure().await?;
         let key = Zeroizing::new(self.key().await.map_err(|_| blocked())?);
-        let pid = body["model"].as_str().ok_or_else(blocked)?;
-        let bound = self.policy.models.get(pid).ok_or_else(blocked)?;
+        if sessions.is_empty() || !self.policy.current() {
+            return Err(blocked());
+        }
         body["provider"] =
-            serde_json::json!({"aci_verified":true,"zdr":true,"aci_session_ids":bound.session_ids});
+            serde_json::json!({"aci_verified":true,"zdr":true,"aci_session_ids":sessions});
         let response = self
             .http
             .post(format!("{PROXY}/v1/chat/completions"))
             .bearer_auth(key.as_str())
             .json(&body)
+            .timeout(Duration::from_secs(180))
             .send()
             .await
             .map_err(|_| {
@@ -401,13 +460,20 @@ fn receipt_verdict(v: &Value, expected_id: &str) -> bool {
     seen.iter().all(|x| *x)
 }
 pub async fn ready(s: &App, m: &Model) -> Result<()> {
+    if s.security.as_ref().is_some_and(|sec| !sec.valid()) {
+        return Err(blocked());
+    }
     if s.cfg.mock {
         return Ok(());
     }
     let p = s.provider.as_ref().ok_or_else(blocked)?;
     p.model(m)?;
     crate::catalog::require(s, m).await?;
-    p.ensure().await
+    p.ensure().await?;
+    if !p.policy.current() || s.security.as_ref().is_some_and(|sec| !sec.valid()) {
+        return Err(blocked());
+    }
+    Ok(())
 }
 #[cfg(test)]
 mod tests {

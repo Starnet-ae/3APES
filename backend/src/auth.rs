@@ -68,16 +68,27 @@ pub async fn web(s: &App, h: &HeaderMap) -> Result<Identity> {
     })
 }
 pub async fn api(s: &App, h: &HeaderMap) -> Result<Identity> {
-    if crate::beta::active(s) && (!s.cfg.developer_tls || !s.security.as_ref().is_some_and(|r|r.valid())){return Err(unauthorized())}
+    if s.security
+        .as_ref()
+        .is_some_and(|sec| !s.cfg.developer_tls || !sec.valid())
+    {
+        return Err(unauthorized());
+    }
     let t = token(h)?;
     if !t.starts_with("3a_") {
         return Err(unauthorized());
     }
     let r=sqlx::query("SELECT id,user_id FROM api_keys WHERE hash=? AND revoked_at IS NULL AND (expires IS NULL OR expires>?)").bind(digest(t)).bind(now()).fetch_optional(&s.db).await?.ok_or_else(unauthorized)?;
     let u: String = r.get("user_id");
+    crate::beta::allowed(s, &u).await?;
     if crate::beta::active(s) {
-        let role:String=sqlx::query_scalar("SELECT role FROM users WHERE id=?").bind(&u).fetch_one(&s.db).await?;
-        if role!="admin"{return Err(Error::denied())}
+        let role: String = sqlx::query_scalar("SELECT role FROM users WHERE id=?")
+            .bind(&u)
+            .fetch_one(&s.db)
+            .await?;
+        if role != "admin" {
+            return Err(Error::denied());
+        }
     }
     Ok(Identity {
         user: u,
@@ -241,8 +252,8 @@ pub async fn login(
     if !valid {
         return Err(unauthorized());
     }
-    let u=u.ok_or_else(unauthorized)?;
-    crate::beta::allowed(&s,&u).await?;
+    let u = u.ok_or_else(unauthorized)?;
+    crate::beta::allowed(&s, &u).await?;
     new_session(&s, &u, &h).await
 }
 pub async fn logout(State(s): State<App>, h: HeaderMap) -> Result<Json<Value>> {
@@ -256,9 +267,9 @@ pub async fn logout(State(s): State<App>, h: HeaderMap) -> Result<Json<Value>> {
 pub async fn session(State(s): State<App>, h: HeaderMap) -> Result<Json<Value>> {
     let a = web(&s, &h).await?;
     let r=sqlx::query("SELECT u.email,w.balance,w.reserved FROM users u JOIN wallets w ON w.user_id=u.id WHERE u.id=?").bind(&a.user).fetch_one(&s.db).await?;
-    let mut remaining=None;
+    let mut remaining = None;
     if crate::beta::active(&s) && !a.admin {
-      remaining=sqlx::query_scalar::<_,i64>("SELECT max(0,allowance-(SELECT count(*) FROM beta_attempts WHERE owner=guest)) FROM beta_scope WHERE guest=?").bind(&a.user).fetch_optional(&s.db).await?;
+        remaining=sqlx::query_scalar::<_,i64>("SELECT max(0,allowance-(SELECT count(*) FROM beta_attempts WHERE owner=guest)) FROM beta_scope WHERE guest=?").bind(&a.user).fetch_optional(&s.db).await?;
     }
     Ok(Json(
         json!({"remaining":remaining,"id":a.user,"email":r.get::<String,_>("email"),"admin":a.admin,"balance":r.get::<i64,_>("balance"),"reserved":r.get::<i64,_>("reserved")}),
@@ -338,7 +349,9 @@ pub async fn reset(State(s): State<App>, Json(b): Json<Reset>) -> Result<Json<Va
 }
 pub async fn keys(State(s): State<App>, h: HeaderMap) -> Result<Json<Value>> {
     let a = web(&s, &h).await?;
-    if crate::beta::active(&s) && !a.admin {return Err(Error::denied())}
+    if crate::beta::active(&s) && !a.admin {
+        return Err(Error::denied());
+    }
     let rows=sqlx::query("SELECT id,name,prefix,created_at,expires,revoked_at FROM api_keys WHERE user_id=? ORDER BY created_at DESC").bind(a.user).fetch_all(&s.db).await?;
     Ok(Json(json!(rows.iter().map(|r|json!({"id":r.get::<String,_>("id"),"name":r.get::<String,_>("name"),"prefix":r.get::<String,_>("prefix"),"created_at":r.get::<i64,_>("created_at"),"expires":r.get::<Option<i64>,_>("expires"),"revoked_at":r.get::<Option<i64>,_>("revoked_at")})).collect::<Vec<_>>() )))
 }
@@ -353,7 +366,9 @@ pub async fn create_key(
     Json(b): Json<KeyBody>,
 ) -> Result<Json<Value>> {
     let a = web(&s, &h).await?;
-    if crate::beta::active(&s) && !a.admin {return Err(Error::denied())}
+    if crate::beta::active(&s) && !a.admin {
+        return Err(Error::denied());
+    }
     if b.name.trim().is_empty()
         || b.name.len() > 80
         || b.expires_days.is_some_and(|x| !(1..=365).contains(&x))
@@ -379,7 +394,9 @@ pub async fn revoke_key(
     Path(k): Path<String>,
 ) -> Result<Json<Value>> {
     let a = web(&s, &h).await?;
-    if crate::beta::active(&s) && !a.admin {return Err(Error::denied())}
+    if crate::beta::active(&s) && !a.admin {
+        return Err(Error::denied());
+    }
     let n = sqlx::query("UPDATE api_keys SET revoked_at=? WHERE id=? AND user_id=?")
         .bind(now())
         .bind(k)

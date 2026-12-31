@@ -130,7 +130,26 @@ export default function Usage({ fail }: { fail: (e: unknown) => void }) {
       <button type="button" onClick={() => load().catch(fail)}>
         Refresh
       </button>
-      <h3>Verified usage by source</h3><p>Charges to your account are zero during this private beta. Phala bills the operator separately. Receipt references are hashes. An unverified attempt can still incur a provider charge.</p>
+      <div className="cards">
+        <div className="panel">
+          <small>Balance</small>
+          <h2>{money(data.balance)}</h2>
+        </div>
+        <div className="panel">
+          <small>Reserved</small>
+          <h2>{money(data.reserved)}</h2>
+        </div>
+        <div className="panel">
+          <small>Available</small>
+          <h2>{money(data.balance - data.reserved)}</h2>
+        </div>
+      </div>
+      <h3>Consumption by source</h3>
+      <p>
+        Settled inference charges, before refunds or corrections. Daily totals
+        cover the last 365 UTC days; recent requests show at most 200 records.
+        Unknown includes historical usage that cannot be attributed reliably.
+      </p>
       <div className="inline">
         <label>
           Source{" "}

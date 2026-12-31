@@ -1,5 +1,5 @@
 import Button from "./Button";
-
+import { usd } from "../api";
 import type { Workspace } from "../hooks/useWorkspace";
 const sections = [
   "Chat",
@@ -41,13 +41,13 @@ export default function Sidebar({
     <aside>
       <div className="brand">
         3<span>apes</span>
-        <sup>TEST</sup>
+        <sup>RC</sup>
       </div>
       <button className="primary" disabled={pending} onClick={createChat}>
         ＋ New chat
       </button>
       <nav>
-        {[...sections.filter(p=>user.admin||!["API Keys","Playground","Docs"].includes(p)), ...(user.admin ? ["Admin"] : [])].map((p) => (
+        {[...sections, ...(user.admin ? ["Admin"] : [])].map((p) => (
           <button
             className={page === p ? "active" : ""}
             key={p}
@@ -88,9 +88,9 @@ export default function Sidebar({
         ))}
       </div>
       <div className="wallet">
-        <small>PRIVATE BETA</small>
-        <strong>{user.admin?"Administrator":(user.remaining??0)+" attempts left"}</strong>
-        <small>Operator funded</small>
+        <small>AVAILABLE CREDIT</small>
+        <strong>{`$${((user.balance - user.reserved) / 1e9).toFixed(2)}`}</strong>
+        <small>{usd(user.reserved)} reserved</small>
       </div>
       <div className="account">{user.email}</div>
       <Button disabled={pending} onClick={logout}>

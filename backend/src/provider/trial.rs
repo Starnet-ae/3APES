@@ -67,7 +67,23 @@ pub(crate) async fn list(s: &App, p: &Provider, a: &Identity) -> Result<Json<Val
         json!({"data":[{"id":ALIAS,"name":"Qwen 2.5 7B · Private beta · synthetic text only","capability":"chat","object":"model","created":0,"owned_by":"3apes","enabled":on,"status":if on{"available"}else{"paused"},"input_ceiling":8192,"output_ceiling":512,"customer_input":0,"customer_output":0}]}),
     ))
 }
+fn trial_target() -> SessionTarget {
+    SessionTarget {
+        upstream_name: "phala-416".into(),
+        app_id: "12af0aa4f9c0a4ec8564cdbca7479cbf04c5ea97".into(),
+        compose_hash: "ea25055fa7490359fcc2e067fc5a8a6ce464a465a5dcf66511ab30d7fa989eb4".into(),
+        os_image_hash: "e6cd2f2dad00b90830f6e4b647d98056e580590adbf70b3449830c6e69de7ca5".into(),
+        devices: 1,
+    }
+}
+#[cfg(test)]
 fn pin(v: &Value, t: i64) -> Result<(String, i64)> {
+    check_pin(v, t, MODEL, &trial_target())
+}
+async fn session(p: &Provider) -> Result<(String, i64)> {
+    resolve(p, MODEL, &trial_target()).await
+}
+fn check_pin(v: &Value, t: i64, model: &str, target: &SessionTarget) -> Result<(String, i64)> {
     let [row] = v["sessions"].as_array().ok_or_else(blocked)?.as_slice() else {
         return Err(blocked());
     };
@@ -86,18 +102,18 @@ fn pin(v: &Value, t: i64) -> Result<(String, i64)> {
         || end <= t + 120
         || end - start > 3600
         || r["verifier_id"] != "private-ai-verifier/phala-direct/v1"
-        || r["upstream_name"] != "phala-416"
-        || x["canonical_model_id"] != MODEL
+        || r["upstream_name"] != target.upstream_name
+        || x["canonical_model_id"] != model
         || x["tcb_status"] != "UpToDate"
         || x["tdx_debug_mode"] != false
         || x["compose_hash_verified"] != true
         || x["hotplug_off"] != true
-        || x["app_id"] != "12af0aa4f9c0a4ec8564cdbca7479cbf04c5ea97"
-        || x["compose_hash"] != "ea25055fa7490359fcc2e067fc5a8a6ce464a465a5dcf66511ab30d7fa989eb4"
-        || x["os_image_hash"] != "e6cd2f2dad00b90830f6e4b647d98056e580590adbf70b3449830c6e69de7ca5"
+        || x["app_id"] != target.app_id
+        || x["compose_hash"] != target.compose_hash
+        || x["os_image_hash"] != target.os_image_hash
         || gpu["cc_mode"] != "on"
         || gpu["devtools"] != false
-        || gpu["devices"] != 1
+        || gpu["devices"] != target.devices
         || gpu["secboot"] != true
         || gpu["dbgstat"] != "disabled"
     {
@@ -105,12 +121,16 @@ fn pin(v: &Value, t: i64) -> Result<(String, i64)> {
     }
     Ok((id.to_owned(), end))
 }
-async fn session(p: &Provider) -> Result<(String, i64)> {
+pub(super) async fn resolve(
+    p: &Provider,
+    model: &str,
+    target: &SessionTarget,
+) -> Result<(String, i64)> {
     let mut cmd = Command::new(PAP);
     cmd.env_clear()
         .args(["sessions", "--json", HOST])
         .args(p.policy.args())
-        .args(["--model", MODEL])
+        .args(["--model", model])
         .kill_on_drop(true);
     for c in CLAIMS {
         cmd.args(["--require-claim", c]);
@@ -122,9 +142,11 @@ async fn session(p: &Provider) -> Result<(String, i64)> {
     if !out.status.success() || out.stdout.len() > 2_000_000 {
         return Err(blocked());
     }
-    pin(
+    check_pin(
         &serde_json::from_slice(&out.stdout).map_err(|_| blocked())?,
         now(),
+        model,
+        target,
     )
 }
 // Count even ambiguous failures. No automatic resubmission or reset on chat deletion.
@@ -448,6 +470,16 @@ mod tests {
     fn rows() -> Value {
         let r:Value=serde_json::from_str(r#"{"claims": {"extra": {"canonical_model_id": "qwen/qwen-2.5-7b-instruct", "tcb_status": "UpToDate", "tdx_debug_mode": false, "compose_hash_verified": true, "hotplug_off": true, "app_id": "12af0aa4f9c0a4ec8564cdbca7479cbf04c5ea97", "compose_hash": "ea25055fa7490359fcc2e067fc5a8a6ce464a465a5dcf66511ab30d7fa989eb4", "os_image_hash": "e6cd2f2dad00b90830f6e4b647d98056e580590adbf70b3449830c6e69de7ca5", "gpu_boot_attestation": {"cc_mode": "on", "dbgstat": "disabled", "devices": 1, "devtools": false, "evidence_sha256": "4dc099ca0f6825dd30e94eaa41d584d0509a06c9aecbf0f39e026da1ae6d7252", "secboot": true}}}, "verifier_id": "private-ai-verifier/phala-direct/v1", "upstream_name": "phala-416", "established_at": 1000, "expires_at": 4600}"#).unwrap();
         json!({"sessions":[{"record":r,"accepted":true,"integrity_ok":true,"unmet_claims":[],"session_id":"a".repeat(64)}]})
+    }
+    #[test]
+    fn signed_target_is_specific_to_model_hardware_and_workload() {
+        let mut expected = trial_target();
+        assert!(check_pin(&rows(), 2000, "other/model", &expected).is_err());
+        expected.devices = 2;
+        assert!(check_pin(&rows(), 2000, MODEL, &expected).is_err());
+        expected.devices = 1;
+        expected.upstream_name = "other".into();
+        assert!(check_pin(&rows(), 2000, MODEL, &expected).is_err());
     }
     #[test]
     fn rotation_preserves_explicit_pins() {

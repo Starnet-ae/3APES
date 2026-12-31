@@ -1,4 +1,5 @@
-import { SECURE } from "../api";
+import { useEffect, useState } from "react";
+import { SECURE, localTrust } from "../api";
 import type { Workspace } from "../hooks/useWorkspace";
 type Props = Pick<
   Workspace,
@@ -13,6 +14,14 @@ export default function Header({
   fail,
   setModel,
 }: Props) {
+  const [verified, setVerified] = useState(() => localTrust().verified_router);
+  useEffect(() => {
+    const timer = setInterval(
+      () => setVerified(localTrust().verified_router),
+      1000,
+    );
+    return () => clearInterval(timer);
+  }, []);
   const modelSelect = (
     <select
       aria-label="Choose model"
@@ -36,7 +45,11 @@ export default function Header({
       <h2>{page}</h2>
       {page === "Chat" && modelSelect}
       <span className="status">
-        {SECURE ? "Attested channel required" : "Unverified development"}
+        {SECURE
+          ? verified
+            ? "Router verified"
+            : "Verification required"
+          : "Local development"}
       </span>
     </header>
   );

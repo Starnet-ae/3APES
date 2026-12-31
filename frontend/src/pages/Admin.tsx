@@ -1,4 +1,3 @@
-import Invite from "./Invite";
 import { useEffect, useState } from "react";
 import { api, usd } from "../api";
 import Button from "../components/Button";
@@ -38,7 +37,7 @@ export default function Admin({
   }, []);
   return (
     <>
-      <Invite fail={fail}/><details><summary>Accounting and catalog tools</summary><p>Wallet grants are test records. Use Tester access above to allocate actual beta requests.</p><h3>Wallet grants</h3>
+      <h3>Wallet grants</h3>
       <form
         className="inline"
         onSubmit={(e) => {
@@ -260,6 +259,6 @@ export default function Admin({
         />
         <button>Settle</button>
       </form>
-    </details></>
+    </>
   );
 }

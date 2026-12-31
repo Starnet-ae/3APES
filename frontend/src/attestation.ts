@@ -26,7 +26,12 @@ export const cat = (...a: Uint8Array[]) => {
   return b;
 };
 export interface Manifest {
-  protocol: "3apes-release-v1";
+  protocol: "3apes-release-v2";
+  freshness_key: string;
+  provider_policy_sha256: string;
+  allow_signup: boolean;
+  allow_api: boolean;
+  wireHash: string;
   image_digest: string;
   mrtd: string;
   rtmr0: string;
@@ -83,7 +88,14 @@ export async function verifyEvidence(
   const m = JSON.parse(td.decode(manifest)) as Manifest;
   const now = Math.floor(Date.now() / 1000);
   if (
-    m.protocol !== "3apes-release-v1" ||
+    m.protocol !== "3apes-release-v2" ||
+    !/^[0-9a-f]{64}$/.test(m.freshness_key) ||
+    !/^[0-9a-f]{64}$/.test(m.provider_policy_sha256) ||
+    m.freshness_key === hex(pinnedSigner.slice(-32)) ||
+    typeof m.allow_signup !== "boolean" ||
+    typeof m.allow_api !== "boolean" ||
+    m.not_after - m.not_before > 31 * 86400 ||
+    m.revocation_epoch < 4 ||
     m.debug_allowed !== false ||
     m.tcb_status !== "UpToDate" ||
     !Number.isSafeInteger(m.not_before) ||
@@ -98,7 +110,11 @@ export async function verifyEvidence(
   )
     throw new Error("Expired or unapproved release");
   if (wireQuote.length < 636) throw new Error("Quote too short");
-  const v = new DataView(wireQuote.buffer, wireQuote.byteOffset, wireQuote.byteLength);
+  const v = new DataView(
+    wireQuote.buffer,
+    wireQuote.byteOffset,
+    wireQuote.byteLength,
+  );
   if (
     v.getUint16(0, true) !== 4 ||
     v.getUint16(2, true) !== 2 ||
@@ -110,8 +126,11 @@ export async function verifyEvidence(
   const size = 636 + v.getUint32(632, true);
   if (
     size !== wireQuote.length &&
-    !(size === 4940 && wireQuote.length === 5010 &&
-      wireQuote.subarray(size).every((byte) => byte === 0))
+    !(
+      size === 4940 &&
+      wireQuote.length === 5010 &&
+      wireQuote.subarray(size).every((byte) => byte === 0)
+    )
   )
     throw new Error("Invalid TDX quote length or padding");
   const quote = wireQuote.slice(0, size);
@@ -149,7 +168,7 @@ export async function verifyEvidence(
   );
   if (hex(binding) !== hex(b.subarray(520, 584)))
     throw new Error("Quote/key/challenge/manifest binding failed");
-  return m;
+  return { ...m, wireHash: hex(digest) };
 }
 
 // Independent signed revocation document, delivered with the pinned frontend trust root.
@@ -176,28 +195,52 @@ export async function verifyRevocations(
     false,
     ["verify"],
   );
-  if (!(await crypto.subtle.verify("Ed25519", signer, sig, payload)))
-    throw new Error("Revocation signature invalid");
-  const r = JSON.parse(td.decode(payload)),
-    now = Math.floor(Date.now() / 1000);
+  const now = Math.floor(Date.now() / 1000);
   const key = "3apes.revocation.high." + hex(pinnedSigner);
   const high = Number(localStorage.getItem(key) || "0");
   if (
-    r.protocol !== "3apes-revocations-v1" ||
-    !Number.isSafeInteger(r.epoch) ||
-    r.epoch < Math.max(minEpoch, high, m.revocation_epoch) ||
-    !Number.isSafeInteger(r.not_before) ||
-    !Number.isSafeInteger(r.not_after) ||
-    now < r.not_before ||
-    now >= r.not_after ||
-    r.not_after - r.not_before > 86400 ||
-    !Array.isArray(r.revoked_image_digests) ||
-    r.revoked_image_digests.some(
-      (d: unknown) => typeof d !== "string" || !/^sha256:[0-9a-f]{64}$/.test(d),
-    )
+    !Number.isSafeInteger(high) ||
+    m.revocation_epoch < Math.max(high, minEpoch) ||
+    now < m.not_before ||
+    now >= m.not_after
   )
-    throw new Error("Revocation policy rejected");
-  localStorage.setItem(key, String(r.epoch));
-  if (r.revoked_image_digests.includes(m.image_digest))
-    throw new Error("Release revoked");
+    throw new Error("Expired or superseded release");
+  if (await crypto.subtle.verify("Ed25519", signer, sig, payload)) {
+    const r = JSON.parse(td.decode(payload));
+    if (
+      r.protocol === "3apes-revocations-v1" &&
+      Number.isSafeInteger(r.epoch) &&
+      r.epoch > m.revocation_epoch &&
+      Number.isSafeInteger(r.not_before) &&
+      Number.isSafeInteger(r.not_after) &&
+      r.not_before <= now &&
+      r.not_after > r.not_before &&
+      r.not_after - r.not_before <= 86400
+    )
+      localStorage.setItem(key, String(r.epoch));
+    throw new Error("Release freshness suspended");
+  }
+  const refresh = await crypto.subtle.importKey(
+    "raw",
+    unhex(m.freshness_key, 32),
+    "Ed25519",
+    false,
+    ["verify"],
+  );
+  if (!(await crypto.subtle.verify("Ed25519", refresh, sig, payload)))
+    throw new Error("Invalid freshness signature");
+  const slot = Math.floor(now / 900) * 900;
+  for (const start of [slot, slot - 900]) {
+    const expected = te.encode(
+      ["3apes-freshness-v1", m.wireHash, String(start)].join("\n"),
+    );
+    if (hex(expected) === hex(payload)) {
+      const floor = Number(localStorage.getItem(key) || "0");
+      if (!Number.isSafeInteger(floor) || floor > m.revocation_epoch)
+        throw new Error("Superseded release");
+      localStorage.setItem(key, String(m.revocation_epoch));
+      return Math.min(m.not_after, start + 1800);
+    }
+  }
+  throw new Error("Expired freshness response or different release");
 }

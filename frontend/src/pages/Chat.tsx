@@ -90,7 +90,7 @@ export default function ChatPage(props: Props) {
           }}
         />
         <div>
-          <small>No tools executed · Test build</small>
+          <small>Tools are never executed here</small>
           {pending ? (
             <Button onClick={stop}>Stop</Button>
           ) : (

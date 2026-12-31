@@ -67,6 +67,14 @@ pub fn release_key() -> anyhow::Result<VerifyingKey> {
 }
 #[derive(Deserialize)]
 pub struct Manifest {
+    #[serde(default)]
+    freshness_key: Option<String>,
+    #[serde(default)]
+    provider_policy_sha256: Option<String>,
+    #[serde(default)]
+    allow_signup: bool,
+    #[serde(default)]
+    allow_api: bool,
     protocol: String,
     image_digest: String,
     mrtd: String,
@@ -87,11 +95,27 @@ fn hex_len(v: &str, n: usize) -> bool {
 }
 impl Manifest {
     fn check(&self, min: i64) -> bool {
-        self.protocol == "3apes-release-v1"
-            && self
-                .image_digest
-                .strip_prefix("sha256:")
-                .is_some_and(|s| hex_len(s, 32))
+        (match self.protocol.as_str() {
+            "3apes-release-v1" => {
+                self.freshness_key.is_none()
+                    && self.provider_policy_sha256.is_none()
+                    && !self.allow_api
+                    && !self.allow_signup
+            }
+            "3apes-release-v2" => {
+                self.freshness_key.as_ref().is_some_and(|k| hex_len(k, 32))
+                    && self
+                        .provider_policy_sha256
+                        .as_ref()
+                        .is_some_and(|k| hex_len(k, 32))
+                    && self.revocation_epoch > 3
+                    && self.not_after.saturating_sub(self.not_before) <= 31 * 86400
+            }
+            _ => false,
+        }) && self
+            .image_digest
+            .strip_prefix("sha256:")
+            .is_some_and(|s| hex_len(s, 32))
             && [
                 &self.mrtd,
                 &self.rtmr0,
@@ -135,6 +159,7 @@ pub struct Security {
     channels: Mutex<HashMap<String, Channel>>,
     quote_limit: Semaphore,
     revocation_high: AtomicI64,
+    fresh_until: AtomicI64,
 }
 impl Security {
     pub fn load() -> anyhow::Result<Arc<Self>> {
@@ -156,7 +181,85 @@ impl Security {
             channels: Mutex::new(HashMap::new()),
             quote_limit: Semaphore::new(4),
             revocation_high: AtomicI64::new(min),
+            fresh_until: AtomicI64::new(0),
         }))
+    }
+    pub(crate) fn binds(&self, signup: bool, api: bool, provider_hash: &str) -> bool {
+        self.policy.allow_signup == signup
+            && self.policy.allow_api == api
+            && self.policy.provider_policy_sha256.as_deref() == Some(provider_hash)
+    }
+    pub(crate) fn delegated(&self) -> bool {
+        self.policy.freshness_key.is_some()
+    }
+    pub(crate) async fn watch(self: &Arc<Self>, db: sqlx::SqlitePool) -> anyhow::Result<()> {
+        if !self.delegated() {
+            return Ok(());
+        }
+        sqlx::query("CREATE TABLE IF NOT EXISTS release_floor(slot INTEGER PRIMARY KEY CHECK(slot=1),epoch INTEGER NOT NULL)").execute(&db).await?;
+        let high=sqlx::query_scalar::<_,i64>("INSERT INTO release_floor VALUES(1,?) ON CONFLICT(slot) DO UPDATE SET epoch=max(epoch,excluded.epoch) RETURNING epoch")
+            .bind(self.policy.revocation_epoch).fetch_one(&db).await?;
+        self.revocation_high.store(high, Ordering::SeqCst);
+        anyhow::ensure!(high == self.policy.revocation_epoch, "Superseded release");
+        let sec = self.clone();
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(12))
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        tokio::spawn(async move {
+            loop {
+                if sec.refresh(&http, &db).await.is_err() {
+                    eprintln!("Release freshness unavailable");
+                }
+                tokio::time::sleep(Duration::from_secs(120)).await;
+            }
+        });
+        Ok(())
+    }
+    async fn refresh(&self, http: &reqwest::Client, db: &sqlx::SqlitePool) -> anyhow::Result<()> {
+        let mut res = http
+            .get("https://3apes.ai/.well-known/3apes-revocations.json")
+            .header("Cache-Control", "no-store")
+            .send()
+            .await?
+            .error_for_status()?;
+        let mut raw = Vec::new();
+        while let Some(b) = res.chunk().await? {
+            anyhow::ensure!(raw.len() + b.len() <= 262144, "document too large");
+            raw.extend_from_slice(&b);
+        }
+        let e: RevocationEnvelope = serde_json::from_slice(&raw)?;
+        let payload = hex::decode(e.payload_hex)?;
+        let sig = Signature::from_slice(&hex::decode(e.signature_hex)?)?;
+        // A higher offline-signed epoch permanently supersedes this release.
+        if release_key()?.verify_strict(&payload, &sig).is_ok() {
+            let r: Revocations = serde_json::from_slice(&payload)?;
+            anyhow::ensure!(
+                r.protocol == "3apes-revocations-v1"
+                    && r.epoch > self.policy.revocation_epoch
+                    && r.not_before <= now()
+                    && r.not_after > r.not_before
+                    && r.not_after.saturating_sub(r.not_before) <= 86400,
+                "invalid supersession"
+            );
+            self.revocation_high.fetch_max(r.epoch, Ordering::SeqCst);
+            sqlx::query("UPDATE release_floor SET epoch=max(epoch,?) WHERE slot=1")
+                .bind(r.epoch)
+                .execute(db)
+                .await?;
+            return Ok(());
+        }
+        let key = hex::decode(self.policy.freshness_key.as_ref().unwrap())?;
+        let key = VerifyingKey::from_bytes(key.as_slice().try_into()?)?;
+        anyhow::ensure!(
+            key != release_key()? && !key.is_weak(),
+            "invalid freshness key"
+        );
+        let expiry = check_freshness(&key, &self.manifest, &payload, &sig, now())?;
+        self.fresh_until
+            .fetch_max(expiry.min(self.policy.not_after), Ordering::SeqCst);
+        Ok(())
     }
     pub(crate) fn valid(&self) -> bool {
         self.policy.not_after > now()
@@ -164,6 +267,10 @@ impl Security {
             && self.revocations().unwrap_or(false)
     }
     fn revocations(&self) -> anyhow::Result<bool> {
+        if self.policy.freshness_key.is_some() {
+            return Ok(self.fresh_until.load(Ordering::SeqCst) > now()
+                && self.revocation_high.load(Ordering::SeqCst) <= self.policy.revocation_epoch);
+        }
         let raw = std::fs::read(envval(
             "RELEASE_REVOCATIONS",
             "/run/release/revocations.json",
@@ -573,7 +680,7 @@ pub fn public_router(s: App) -> Router {
 }
 pub async fn status(State(s): State<App>) -> Json<Value> {
     Json(
-        json!({"mode":if s.security.is_some(){"hardware-test"}else{"development"},"router_attestation_verified":false,"browser_hpke_enabled":s.security.is_some(),"provider_independently_verified":false,"production_ready":false,"mock_provider":s.cfg.mock,"message":"Verification is performed independently by each client. Candidate only; no real customer funds or confidential prompts."}),
+        json!({"mode":if s.security.is_some(){"hardware-test"}else{"development"},"release_current":s.security.as_ref().is_some_and(|sec|sec.valid()),"signup_enabled":s.cfg.signup,"password_reset_enabled":!s.cfg.mail_key.is_empty() && !s.cfg.mail_from.is_empty(),"developer_api":s.cfg.developer_tls,"router_attestation_verified":false,"browser_hpke_enabled":s.security.is_some(),"provider_independently_verified":false,"production_ready":false,"mock_provider":s.cfg.mock,"message":"Verification is performed independently by each client. Candidate only; no real customer funds or confidential prompts."}),
     )
 }
 #[cfg(test)]
@@ -619,4 +726,44 @@ mod tests {
             binding(&[0; 32], &[1; 32], "b", b"manifest")
         );
     }
+}
+
+// Fixed 15-minute intervals. No free-form statements or authority to issue releases.
+fn check_freshness(
+    key: &VerifyingKey,
+    manifest: &[u8],
+    payload: &[u8],
+    sig: &Signature,
+    t: i64,
+) -> anyhow::Result<i64> {
+    key.verify_strict(payload, sig)?;
+    let digest = hex::encode(Sha256::digest(manifest));
+    for start in [t / 900 * 900, t / 900 * 900 - 900] {
+        let expected = format!("3apes-freshness-v1\n{digest}\n{start}");
+        if payload == expected.as_bytes() {
+            return Ok(start + 1800);
+        }
+    }
+    anyhow::bail!("Freshness response expired or scoped to another release")
+}
+#[cfg(test)]
+#[test]
+fn freshness_is_limited_to_one_exact_manifest_and_two_intervals() {
+    use ed25519_dalek::{Signer, SigningKey};
+    let sk = SigningKey::from_bytes(&[8u8; 32]);
+    let key = sk.verifying_key();
+    let msg = format!(
+        "3apes-freshness-v1\n{}\n900",
+        hex::encode(Sha256::digest(b"release"))
+    );
+    let data = msg.as_bytes();
+    let sig = sk.sign(data);
+    assert_eq!(
+        check_freshness(&key, b"release", data, &sig, 2699).unwrap(),
+        2700
+    );
+    assert!(check_freshness(&key, b"release", data, &sig, 2700).is_err());
+    assert!(check_freshness(&key, b"release", data, &sig, 899).is_err());
+    assert!(check_freshness(&key, b"release-2", data, &sig, 901).is_err());
+    assert!(check_freshness(&key, b"release", data, &sk.sign(b"wrong"), 901).is_err());
 }

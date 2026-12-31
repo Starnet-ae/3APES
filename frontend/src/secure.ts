@@ -29,6 +29,7 @@ type Channel = {
   expires: number;
   manifest: Manifest;
   count: number;
+  freshUntil: number;
 };
 let channel: Channel | null = null;
 let establishing: Promise<Channel> | null = null;
@@ -42,11 +43,13 @@ function pin(): Uint8Array {
   return unhex(p, 44);
 }
 export function localTrust() {
-  return channel && channel.expires > Date.now() / 1000
+  return channel &&
+    Math.min(channel.expires, channel.freshUntil) > Date.now() / 1000
     ? {
         verified_router: true,
         image_digest: channel.manifest.image_digest,
-        expires: channel.expires,
+        expires: Math.min(channel.expires, channel.freshUntil),
+        developer_api: channel.manifest.allow_api,
         revocation_epoch: channel.manifest.revocation_epoch,
       }
     : { verified_router: false };
@@ -84,6 +87,7 @@ async function establish(base: string): Promise<Channel> {
       expires: evidence.expires,
       manifest,
       count: 0,
+      freshUntil: 0,
     };
     channel = c;
     return c;
@@ -236,7 +240,7 @@ export async function secureRequest(
     throw new Error("Unsupported protected request");
   const c = await establish(base);
   try {
-    await verifyRevocations(
+    c.freshUntil = await verifyRevocations(
       c.manifest,
       pin(),
       Number(import.meta.env.VITE_MIN_REVOCATION_EPOCH || "0"),

@@ -160,9 +160,9 @@ pub async fn playground(
 }
 async fn run_api(s: App, a: auth::Identity, h: HeaderMap, mut v: Value) -> Result<Response> {
     live_block(&s)?;
-    if let Some(p)=s.provider.as_ref().filter(|p| p.trial()){
-        let (model,_,stream)=validate(&v)?;
-        return crate::provider::trial::stateless(&s,p,&a,model,&v,stream,idem(&h)?).await;
+    if let Some(p) = s.provider.as_ref().filter(|p| p.trial()) {
+        let (model, _, stream) = validate(&v)?;
+        return crate::provider::trial::stateless(&s, p, &a, model, &v, stream, idem(&h)?).await;
     }
     let (alias, max, stream) = validate(&v)?;
     let m = models::selected(&s, alias).await?;
@@ -242,9 +242,9 @@ fn usage(v: &Value) -> Option<(i64, i64)> {
     if i < 0
         || o < 0
         || i.checked_add(o).is_none()
-        || v["usage"]["total_tokens"]
-            .as_i64()
-            .is_some_and(|t| Some(t) != i.checked_add(o))
+        || v["usage"]
+            .get("total_tokens")
+            .is_some_and(|t| t.as_i64() != i.checked_add(o))
     {
         return None;
     }
@@ -353,6 +353,26 @@ impl Decoder {
 mod tests {
     use super::*;
     #[test]
+    fn model_identity_and_usage() {
+        assert!(same_model(Some(&json!("approved")), "approved", false));
+        assert!(!same_model(Some(&json!("other")), "approved", true));
+        assert!(!same_model(None, "approved", false));
+        assert_eq!(
+            usage(&json!({"usage":{"prompt_tokens":34,"completion_tokens":2,"total_tokens":36}})),
+            Some((34, 2))
+        );
+        assert_eq!(
+            usage(&json!({"usage":{"prompt_tokens":34,"completion_tokens":2,"total_tokens":37}})),
+            None
+        );
+        assert_eq!(
+            usage(
+                &json!({"usage":{"prompt_tokens":34,"completion_tokens":2,"total_tokens":"unknown"}})
+            ),
+            None
+        );
+    }
+    #[test]
     fn split_sse() {
         let mut d = Decoder::default();
         assert!(d.push(b"data: {\"a\":").unwrap().is_empty());
@@ -411,7 +431,16 @@ async fn start_live(s: App, r: Reservation, v: Value, stream: bool) -> Result<Re
             let _ = response_tx.send(e.into_response());
             return;
         }
-        if response_tx.is_closed() {
+        // Session selection is local to PAP. Failure here incurs no model charge.
+        let sessions = match p.selected_sessions(&r.model.provider_id).await {
+            Ok(ids) => ids,
+            Err(e) => {
+                let _ = billing::release(&s.db, &r.id).await;
+                let _ = response_tx.send(e.into_response());
+                return;
+            }
+        };
+        if response_tx.is_closed() || !s.security.as_ref().is_some_and(|sec| sec.valid()) {
             let _ = billing::release(&s.db, &r.id).await;
             return;
         }
@@ -420,7 +449,7 @@ async fn start_live(s: App, r: Reservation, v: Value, stream: bool) -> Result<Re
             let _ = response_tx.send(e.into_response());
             return;
         }
-        let upstream = tokio::select! {r=p.send(request_body(v,&r,stream))=>r,_=response_tx.closed()=>{fail_execution(&s,&r).await;return}};
+        let upstream = tokio::select! {r=p.send(request_body(v,&r,stream),sessions)=>r,_=response_tx.closed()=>{fail_execution(&s,&r).await;return}};
         let (upstream, credential) = match upstream {
             Ok(up) => up,
             Err(e) => {
@@ -429,10 +458,15 @@ async fn start_live(s: App, r: Reservation, v: Value, stream: bool) -> Result<Re
                 return;
             }
         };
-        if !upstream.status().is_success() {
+        if upstream.status() != StatusCode::OK {
             let res = provider_http_error(&upstream, &r);
             fail_execution(&s, &r).await;
             let _ = response_tx.send(res);
+            return;
+        }
+        if upstream.headers().get_all("x-receipt-id").iter().count() != 1 {
+            fail_execution(&s, &r).await;
+            let _ = response_tx.send(provider_error().into_response());
             return;
         }
         let receipt = match upstream
@@ -484,9 +518,15 @@ async fn start_live(s: App, r: Reservation, v: Value, stream: bool) -> Result<Re
     });
     response_rx.await.map_err(|_| Error::internal())
 }
+fn same_model(value: Option<&Value>, expected: &str, stream: bool) -> bool {
+    match value {
+        None => stream, // A final usage-only event may omit the model.
+        Some(v) => v.as_str() == Some(expected),
+    }
+}
 fn sanitize(mut v: Value, r: &Reservation, stream: bool) -> Result<Value> {
     let obj = v.as_object_mut().ok_or_else(provider_error)?;
-    if obj.contains_key("error") {
+    if obj.contains_key("error") || !same_model(obj.get("model"), &r.model.provider_id, stream) {
         return Err(provider_error());
     }
     let choices = obj
@@ -525,6 +565,7 @@ async fn settle_verified(
     r: &Reservation,
     receipt: &str,
     credential: &str,
+    chat_reply: Option<&str>,
     (i, o): (i64, i64),
 ) -> Result<()> {
     if i > r.model.input_ceiling || o > r.output {
@@ -542,8 +583,20 @@ async fn settle_verified(
         }
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     }
-    if !valid {
+    if !valid
+        || !s.security.as_ref().is_some_and(|sec| sec.valid())
+        || !p.approved(
+            &r.model.provider_id,
+            r.model.input_ceiling,
+            r.model.output_ceiling,
+            r.model.provider_input,
+            r.model.provider_output,
+        )
+    {
         return Err(provider_error());
+    }
+    if let Some(text) = chat_reply {
+        billing::partial(&s.db, r, text).await?;
     }
     billing::settle(
         &s.db,
@@ -583,7 +636,7 @@ async fn live_json(
     if !choice["finish_reason"].is_string() || !choice["message"].is_object() {
         return Err(provider_error());
     }
-    settle_verified(s, r, receipt, credential, counts).await?;
+    settle_verified(s, r, receipt, credential, None, counts).await?;
     Ok(v)
 }
 async fn live_stream(
@@ -608,11 +661,21 @@ async fn live_stream(
     let mut done = false;
     let mut finished = false;
     let mut partial = String::new();
+    // Hold every provider frame until receipt, metering and settlement succeed.
+    let mut pending = Vec::new();
+    let mut size: usize = 0;
     loop {
         let next = tokio::select! {n=bytes.next()=>n,_=tx.closed()=>return Err(Error::conflict("Client disconnected"))};
         let Some(chunk) = next else { break };
         let chunk = chunk.map_err(|_| provider_error())?;
+        size = size.saturating_add(chunk.len());
+        if size > 16 * 1024 * 1024 {
+            return Err(provider_error());
+        }
         for frame in decoder.push(&chunk)? {
+            if pending.len() >= 32768 {
+                return Err(provider_error());
+            }
             if done {
                 return Err(provider_error());
             }
@@ -623,10 +686,15 @@ async fn live_stream(
             let v: Value = serde_json::from_str(&frame).map_err(|_| provider_error())?;
             if !v["usage"].is_null() {
                 let n = usage(&v).ok_or_else(provider_error)?;
-                if counts.is_some_and(|prev| prev != n) {
+                if counts.is_some() {
                     return Err(provider_error());
                 }
                 counts = Some(n)
+            }
+            if v["choices"].as_array().is_some_and(|c| !c.is_empty())
+                && (finished || v["model"].as_str() != Some(&r.model.provider_id))
+            {
+                return Err(provider_error());
             }
             let v = sanitize(v, r, true)?;
             if let Some(c) = v["choices"].as_array().and_then(|a| a.first()) {
@@ -642,11 +710,10 @@ async fn live_stream(
                             return Err(provider_error());
                         }
                         partial.push_str(content);
-                        billing::partial(&s.db, r, &partial).await?;
                     }
                 }
             }
-            emit(tx, v).await?;
+            pending.push(v);
         }
     }
     if !done || !finished || !decoder.buf.is_empty() || !decoder.data.is_empty() {
@@ -657,9 +724,13 @@ async fn live_stream(
         r,
         receipt,
         credential,
+        r.chat.as_ref().map(|_| partial.as_str()),
         counts.ok_or_else(provider_error)?,
     )
     .await?;
+    for frame in pending {
+        emit(tx, frame).await?;
+    }
     let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
     Ok(())
 }
